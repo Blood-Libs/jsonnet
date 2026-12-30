@@ -1,0 +1,2392 @@
+/// Complete Google Jsonnet standard library (`std.*` — 125+ built-in functions & `std.pi`).
+/// 100% pure (`caps: []`, 0 `unsafe`, 0 external deps) using Blood `std.f64`, `std.crypto`,
+/// `std.enc`, `std.text`, and `std.json`.
+namespace jsonnet
+
+priv fn reg_builtin(
+    mut vm: Vm,
+    mut field_order: Vec<str>,
+    mut fields: std.SecureMap<str, FieldDef>,
+    name: str,
+    bid: BuiltinId,
+) {
+    let fid: u64 = vm.alloc_func(FuncData.Builtin(bid))
+    field_order.push(name.clone())
+    fields.insert(
+        name.clone(),
+        FieldDef {
+            source: .Const(Val.Func(fid)),
+            plus: false,
+            vis: .Hidden,
+            span: Span.none(),
+        },
+    )
+}
+
+/// Construct the base `std` object containing all built-in functions and constants as hidden fields.
+pub fn build_std_object(mut vm: Vm) -> u64 {
+    let order: Vec<str> = []
+    let fields: std.SecureMap<str, FieldDef> = new_smap(vm.sip_key)
+
+    // Constant: std.pi
+    order.push("pi")
+    fields.insert(
+        "pi",
+        FieldDef {
+            source: .Const(Val.Num(std.f64.PI)),
+            plus: false,
+            vis: .Hidden,
+            span: Span.none(),
+        },
+    )
+
+    // Types & Introspection
+    reg_builtin(mut vm, mut order, mut fields, "id", .Id)
+    reg_builtin(mut vm, mut order, mut fields, "type", .Type)
+    reg_builtin(mut vm, mut order, mut fields, "length", .Length)
+    reg_builtin(mut vm, mut order, mut fields, "isString", .IsString)
+    reg_builtin(mut vm, mut order, mut fields, "isNumber", .IsNumber)
+    reg_builtin(mut vm, mut order, mut fields, "isBoolean", .IsBoolean)
+    reg_builtin(mut vm, mut order, mut fields, "isObject", .IsObject)
+    reg_builtin(mut vm, mut order, mut fields, "isArray", .IsArray)
+    reg_builtin(mut vm, mut order, mut fields, "isFunction", .IsFunction)
+    reg_builtin(mut vm, mut order, mut fields, "isNull", .IsNull)
+    reg_builtin(mut vm, mut order, mut fields, "equals", .Equals)
+    reg_builtin(mut vm, mut order, mut fields, "primitiveEquals", .PrimitiveEquals)
+    reg_builtin(mut vm, mut order, mut fields, "assertEqual", .AssertEqual)
+    reg_builtin(mut vm, mut order, mut fields, "extVar", .ExtVar)
+    reg_builtin(mut vm, mut order, mut fields, "trace", .Trace)
+    reg_builtin(mut vm, mut order, mut fields, "xor", .Xor)
+    reg_builtin(mut vm, mut order, mut fields, "xnor", .Xnor)
+
+    // Math
+    reg_builtin(mut vm, mut order, mut fields, "abs", .Abs)
+    reg_builtin(mut vm, mut order, mut fields, "sign", .Sign)
+    reg_builtin(mut vm, mut order, mut fields, "floor", .Floor)
+    reg_builtin(mut vm, mut order, mut fields, "ceil", .Ceil)
+    reg_builtin(mut vm, mut order, mut fields, "round", .Round)
+    reg_builtin(mut vm, mut order, mut fields, "max", .Max)
+    reg_builtin(mut vm, mut order, mut fields, "min", .Min)
+    reg_builtin(mut vm, mut order, mut fields, "clamp", .Clamp)
+    reg_builtin(mut vm, mut order, mut fields, "mod", .Mod)
+    reg_builtin(mut vm, mut order, mut fields, "modulo", .Modulo)
+    reg_builtin(mut vm, mut order, mut fields, "pow", .Pow)
+    reg_builtin(mut vm, mut order, mut fields, "sqrt", .Sqrt)
+    reg_builtin(mut vm, mut order, mut fields, "log", .Log)
+    reg_builtin(mut vm, mut order, mut fields, "log2", .Log2)
+    reg_builtin(mut vm, mut order, mut fields, "log10", .Log10)
+    reg_builtin(mut vm, mut order, mut fields, "exp", .Exp)
+    reg_builtin(mut vm, mut order, mut fields, "sin", .Sin)
+    reg_builtin(mut vm, mut order, mut fields, "cos", .Cos)
+    reg_builtin(mut vm, mut order, mut fields, "tan", .Tan)
+    reg_builtin(mut vm, mut order, mut fields, "asin", .Asin)
+    reg_builtin(mut vm, mut order, mut fields, "acos", .Acos)
+    reg_builtin(mut vm, mut order, mut fields, "atan", .Atan)
+    reg_builtin(mut vm, mut order, mut fields, "atan2", .Atan2)
+    reg_builtin(mut vm, mut order, mut fields, "hypot", .Hypot)
+    reg_builtin(mut vm, mut order, mut fields, "mantissa", .Mantissa)
+    reg_builtin(mut vm, mut order, mut fields, "exponent", .Exponent)
+    reg_builtin(mut vm, mut order, mut fields, "deg2rad", .Deg2Rad)
+    reg_builtin(mut vm, mut order, mut fields, "rad2deg", .Rad2Deg)
+    reg_builtin(mut vm, mut order, mut fields, "isEven", .IsEven)
+    reg_builtin(mut vm, mut order, mut fields, "isOdd", .IsOdd)
+    reg_builtin(mut vm, mut order, mut fields, "isInteger", .IsInteger)
+    reg_builtin(mut vm, mut order, mut fields, "isDecimal", .IsDecimal)
+    reg_builtin(mut vm, mut order, mut fields, "sum", .Sum)
+    reg_builtin(mut vm, mut order, mut fields, "avg", .Avg)
+
+    // Strings, Formatting, Escaping, Parsing, Encoding, Crypto
+    reg_builtin(mut vm, mut order, mut fields, "format", .Format)
+    reg_builtin(mut vm, mut order, mut fields, "toString", .ToString)
+    reg_builtin(mut vm, mut order, mut fields, "codepoint", .Codepoint)
+    reg_builtin(mut vm, mut order, mut fields, "char", .Char)
+    reg_builtin(mut vm, mut order, mut fields, "substr", .Substr)
+    reg_builtin(mut vm, mut order, mut fields, "startsWith", .StartsWith)
+    reg_builtin(mut vm, mut order, mut fields, "endsWith", .EndsWith)
+    reg_builtin(mut vm, mut order, mut fields, "asciiLower", .AsciiLower)
+    reg_builtin(mut vm, mut order, mut fields, "asciiUpper", .AsciiUpper)
+    reg_builtin(mut vm, mut order, mut fields, "strReplace", .StrReplace)
+    reg_builtin(mut vm, mut order, mut fields, "split", .Split)
+    reg_builtin(mut vm, mut order, mut fields, "splitLimit", .SplitLimit)
+    reg_builtin(mut vm, mut order, mut fields, "splitLimitR", .SplitLimitR)
+    reg_builtin(mut vm, mut order, mut fields, "join", .Join)
+    reg_builtin(mut vm, mut order, mut fields, "deepJoin", .DeepJoin)
+    reg_builtin(mut vm, mut order, mut fields, "lines", .Lines)
+    reg_builtin(mut vm, mut order, mut fields, "stringChars", .StringChars)
+    reg_builtin(mut vm, mut order, mut fields, "findSubstr", .FindSubstr)
+    reg_builtin(mut vm, mut order, mut fields, "isEmpty", .IsEmpty)
+    reg_builtin(mut vm, mut order, mut fields, "equalsIgnoreCase", .EqualsIgnoreCase)
+    reg_builtin(mut vm, mut order, mut fields, "stripChars", .StripChars)
+    reg_builtin(mut vm, mut order, mut fields, "lstripChars", .LstripChars)
+    reg_builtin(mut vm, mut order, mut fields, "rstripChars", .RstripChars)
+    reg_builtin(mut vm, mut order, mut fields, "trim", .Trim)
+    reg_builtin(mut vm, mut order, mut fields, "resolvePath", .ResolvePath)
+    reg_builtin(mut vm, mut order, mut fields, "escapeStringJson", .EscapeStringJson)
+    reg_builtin(mut vm, mut order, mut fields, "escapeStringBash", .EscapeStringBash)
+    reg_builtin(mut vm, mut order, mut fields, "escapeStringPython", .EscapeStringPython)
+    reg_builtin(mut vm, mut order, mut fields, "escapeStringDollars", .EscapeStringDollars)
+    reg_builtin(mut vm, mut order, mut fields, "escapeStringXML", .EscapeStringXml)
+    reg_builtin(mut vm, mut order, mut fields, "parseInt", .ParseInt)
+    reg_builtin(mut vm, mut order, mut fields, "parseOctal", .ParseOctal)
+    reg_builtin(mut vm, mut order, mut fields, "parseHex", .ParseHex)
+    reg_builtin(mut vm, mut order, mut fields, "parseJson", .ParseJson)
+    reg_builtin(mut vm, mut order, mut fields, "manifestJson", .ManifestJson)
+    reg_builtin(mut vm, mut order, mut fields, "manifestJsonEx", .ManifestJsonEx)
+    reg_builtin(mut vm, mut order, mut fields, "manifestJsonMinified", .ManifestJsonMinified)
+    reg_builtin(mut vm, mut order, mut fields, "manifestYamlDoc", .ManifestYamlDoc)
+    reg_builtin(mut vm, mut order, mut fields, "manifestYamlStream", .ManifestYamlStream)
+    reg_builtin(mut vm, mut order, mut fields, "manifestIni", .ManifestIni)
+    reg_builtin(mut vm, mut order, mut fields, "manifestToml", .ManifestToml)
+    reg_builtin(mut vm, mut order, mut fields, "manifestTomlEx", .ManifestTomlEx)
+    reg_builtin(mut vm, mut order, mut fields, "manifestPython", .ManifestPython)
+    reg_builtin(mut vm, mut order, mut fields, "manifestPythonVars", .ManifestPythonVars)
+    reg_builtin(mut vm, mut order, mut fields, "manifestXmlJsonml", .ManifestXmlJsonml)
+    reg_builtin(mut vm, mut order, mut fields, "encodeUTF8", .EncodeUtf8)
+    reg_builtin(mut vm, mut order, mut fields, "decodeUTF8", .DecodeUtf8)
+    reg_builtin(mut vm, mut order, mut fields, "base64", .Base64)
+    reg_builtin(mut vm, mut order, mut fields, "base64Decode", .Base64Decode)
+    reg_builtin(mut vm, mut order, mut fields, "base64DecodeBytes", .Base64DecodeBytes)
+    reg_builtin(mut vm, mut order, mut fields, "md5", .Md5)
+    reg_builtin(mut vm, mut order, mut fields, "sha1", .Sha1)
+    reg_builtin(mut vm, mut order, mut fields, "sha256", .Sha256)
+    reg_builtin(mut vm, mut order, mut fields, "sha512", .Sha512)
+
+    // Arrays & Sets
+    reg_builtin(mut vm, mut order, mut fields, "makeArray", .MakeArray)
+    reg_builtin(mut vm, mut order, mut fields, "range", .Range)
+    reg_builtin(mut vm, mut order, mut fields, "slice", .Slice)
+    reg_builtin(mut vm, mut order, mut fields, "map", .Map)
+    reg_builtin(mut vm, mut order, mut fields, "mapWithIndex", .MapWithIndex)
+    reg_builtin(mut vm, mut order, mut fields, "filter", .Filter)
+    reg_builtin(mut vm, mut order, mut fields, "filterMap", .FilterMap)
+    reg_builtin(mut vm, mut order, mut fields, "flatMap", .FlatMap)
+    reg_builtin(mut vm, mut order, mut fields, "foldl", .Foldl)
+    reg_builtin(mut vm, mut order, mut fields, "foldr", .Foldr)
+    reg_builtin(mut vm, mut order, mut fields, "flattenArrays", .FlattenArrays)
+    reg_builtin(mut vm, mut order, mut fields, "flattenDeepArray", .FlattenDeepArray)
+    reg_builtin(mut vm, mut order, mut fields, "reverse", .Reverse)
+    reg_builtin(mut vm, mut order, mut fields, "sort", .Sort)
+    reg_builtin(mut vm, mut order, mut fields, "uniq", .Uniq)
+    reg_builtin(mut vm, mut order, mut fields, "set", .Set)
+    reg_builtin(mut vm, mut order, mut fields, "setMember", .SetMember)
+    reg_builtin(mut vm, mut order, mut fields, "setUnion", .SetUnion)
+    reg_builtin(mut vm, mut order, mut fields, "setInter", .SetInter)
+    reg_builtin(mut vm, mut order, mut fields, "setDiff", .SetDiff)
+    reg_builtin(mut vm, mut order, mut fields, "member", .Member)
+    reg_builtin(mut vm, mut order, mut fields, "contains", .Contains)
+    reg_builtin(mut vm, mut order, mut fields, "count", .Count)
+    reg_builtin(mut vm, mut order, mut fields, "find", .Find)
+    reg_builtin(mut vm, mut order, mut fields, "remove", .Remove)
+    reg_builtin(mut vm, mut order, mut fields, "removeAt", .RemoveAt)
+    reg_builtin(mut vm, mut order, mut fields, "all", .All)
+    reg_builtin(mut vm, mut order, mut fields, "any", .Any)
+    reg_builtin(mut vm, mut order, mut fields, "minArray", .MinArray)
+    reg_builtin(mut vm, mut order, mut fields, "maxArray", .MaxArray)
+    reg_builtin(mut vm, mut order, mut fields, "repeat", .Repeat)
+
+    // Objects
+    reg_builtin(mut vm, mut order, mut fields, "objectFields", .ObjectFields)
+    reg_builtin(mut vm, mut order, mut fields, "objectFieldsAll", .ObjectFieldsAll)
+    reg_builtin(mut vm, mut order, mut fields, "objectFieldsEx", .ObjectFieldsEx)
+    reg_builtin(mut vm, mut order, mut fields, "objectHas", .ObjectHas)
+    reg_builtin(mut vm, mut order, mut fields, "objectHasAll", .ObjectHasAll)
+    reg_builtin(mut vm, mut order, mut fields, "objectHasEx", .ObjectHasEx)
+    reg_builtin(mut vm, mut order, mut fields, "objectValues", .ObjectValues)
+    reg_builtin(mut vm, mut order, mut fields, "objectValuesAll", .ObjectValuesAll)
+    reg_builtin(mut vm, mut order, mut fields, "objectKeysValues", .ObjectKeysValues)
+    reg_builtin(mut vm, mut order, mut fields, "objectKeysValuesAll", .ObjectKeysValuesAll)
+    reg_builtin(mut vm, mut order, mut fields, "objectRemoveKey", .ObjectRemoveKey)
+    reg_builtin(mut vm, mut order, mut fields, "mapWithKey", .MapWithKey)
+    reg_builtin(mut vm, mut order, mut fields, "get", .Get)
+    reg_builtin(mut vm, mut order, mut fields, "prune", .Prune)
+    reg_builtin(mut vm, mut order, mut fields, "mergePatch", .MergePatch)
+
+    let lid: u64 = vm.alloc_layer(LayerData.Fields {
+        env: 0,
+        outer_root: .None,
+        locals: [],
+        asserts: [],
+        field_order: move order,
+        fields: move fields,
+    })
+    vm.alloc_obj([lid], .None)
+}
+
+/// Official Jsonnet parameter names for every `std.*` builtin (supports named arguments and `std.length(std.fn)`).
+pub fn builtin_param_names(bid: BuiltinId) -> Vec<str> {
+    match bid {
+        .Id => ["x"],
+        .Type => ["x"],
+        .Length => ["x"],
+        .IsString | .IsNumber | .IsBoolean | .IsObject | .IsArray | .IsFunction | .IsNull => ["v"],
+        .Equals => ["a", "b"],
+        .PrimitiveEquals => ["x", "y"],
+        .AssertEqual => ["a", "b"],
+        .ExtVar => ["x"],
+        .Trace => ["str", "rest"],
+        .Xor | .Xnor => ["x", "y"],
+        .Abs | .Sign => ["n"],
+        .Floor | .Ceil | .Round | .Sqrt | .Log | .Log2 | .Log10 | .Exp => ["x"],
+        .Sin | .Cos | .Tan | .Asin | .Acos | .Atan => ["x"],
+        .Atan2 => ["y", "x"],
+        .Hypot => ["x", "y"],
+        .Mantissa | .Exponent | .Deg2Rad | .Rad2Deg => ["x"],
+        .IsEven | .IsOdd | .IsInteger | .IsDecimal => ["x"],
+        .Max | .Min => ["a", "b"],
+        .Clamp => ["x", "minVal", "maxVal"],
+        .Mod => ["a", "b"],
+        .Modulo => ["x", "y"],
+        .Pow => ["x", "n"],
+        .Sum => ["arr"],
+        .Avg => ["arr", "onEmpty"],
+        .Format => ["str", "vals"],
+        .ToString => ["a"],
+        .Codepoint => ["str"],
+        .Char => ["n"],
+        .Substr => ["str", "from", "len"],
+        .StartsWith | .EndsWith => ["a", "b"],
+        .AsciiLower | .AsciiUpper | .Trim | .StringChars | .IsEmpty => ["str"],
+        .StrReplace => ["str", "from", "to"],
+        .Split => ["str", "c"],
+        .SplitLimit | .SplitLimitR => ["str", "c", "maxsplits"],
+        .Join => ["sep", "arr"],
+        .DeepJoin | .Lines => ["arr"],
+        .FindSubstr => ["pat", "str"],
+        .EqualsIgnoreCase => ["str1", "str2"],
+        .StripChars | .LstripChars | .RstripChars => ["str", "chars"],
+        .ResolvePath => ["f", "r"],
+        .EscapeStringJson | .EscapeStringBash | .EscapeStringDollars | .EscapeStringXml => ["str_"],
+        .EscapeStringPython => ["str"],
+        .ParseInt | .ParseOctal | .ParseHex | .ParseJson => ["str"],
+        .ManifestJson | .ManifestJsonMinified | .ManifestToml | .ManifestXmlJsonml => ["value"],
+        .ManifestJsonEx => ["value", "indent", "newline", "key_val_sep"],
+        .ManifestYamlDoc => ["value", "indent_array_in_object", "quote_keys"],
+        .ManifestYamlStream => ["value", "indent_array_in_object", "c_document_end", "quote_keys"],
+        .ManifestIni => ["ini"],
+        .ManifestTomlEx => ["value", "indent"],
+        .ManifestPython => ["v"],
+        .ManifestPythonVars => ["conf"],
+        .EncodeUtf8 => ["str"],
+        .DecodeUtf8 => ["arr", "lossy"],
+        .Base64 => ["input"],
+        .Base64Decode => ["str", "lossy"],
+        .Base64DecodeBytes => ["str"],
+        .Md5 => ["s"],
+        .Sha1 | .Sha256 | .Sha512 => ["str"],
+        .MakeArray => ["sz", "func"],
+        .Range => ["from", "to"],
+        .Slice => ["indexable", "index", "end", "step"],
+        .Map | .MapWithIndex | .Filter | .FlatMap => ["func", "arr"],
+        .FilterMap => ["filter_func", "map_func", "arr"],
+        .Foldl | .Foldr => ["func", "arr", "init"],
+        .FlattenArrays => ["arrs"],
+        .FlattenDeepArray => ["value"],
+        .Reverse | .All | .Any => ["arr"],
+        .Sort | .Uniq | .Set => ["arr", "keyF"],
+        .SetMember => ["x", "arr", "keyF"],
+        .SetUnion | .SetInter | .SetDiff => ["a", "b", "keyF"],
+        .Member | .Count => ["arr", "x"],
+        .Contains | .Remove => ["arr", "elem"],
+        .Find => ["value", "arr"],
+        .RemoveAt => ["arr", "at"],
+        .MinArray | .MaxArray => ["arr", "keyF", "onEmpty"],
+        .Repeat => ["what", "count"],
+        .ObjectFields | .ObjectFieldsAll | .ObjectValues | .ObjectValuesAll | .ObjectKeysValues | .ObjectKeysValuesAll => ["o"],
+        .ObjectFieldsEx => ["obj", "hidden"],
+        .ObjectHas | .ObjectHasAll => ["o", "f"],
+        .ObjectHasEx => ["obj", "fname", "hidden"],
+        .ObjectRemoveKey => ["obj", "key"],
+        .MapWithKey => ["func", "obj"],
+        .Get => ["o", "f", "default", "inc_hidden"],
+        .Prune => ["a"],
+        .MergePatch => ["target", "patch"],
+    }
+}
+
+/// Bind positional and named argument thunks into slots matching `param_names`.
+priv fn bind_builtin_args(
+    vm: Vm,
+    param_names: [str],
+    move pos_thunks: Vec<u64>,
+    move named_thunks: Vec<(str, u64)>,
+    span: Span,
+) -> Vec<Option<u64>> fails { JsonnetError } {
+    let n: u64 = param_names.len
+    if pos_thunks.len() > n {
+        fail vm.make_error(.RuntimeError, span, "too many arguments: expected at most $n, got ${pos_thunks.len()}")
+    }
+    let slots: Vec<Option<u64>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        slots.push(.None)
+    }
+    for i in 0..pos_thunks.len() {
+        slots[i] = .Some(pos_thunks[i])
+    }
+    for pair in move named_thunks {
+        let found: Option<u64> = .None
+        for i in 0..n {
+            if param_names[i] == pair.0 {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found else {
+            fail vm.make_error(.RuntimeError, span, "builtin has no parameter named '${pair.0}'")
+        }
+        if slots[idx].is_some() {
+            fail vm.make_error(.RuntimeError, span, "parameter '${pair.0}' bound more than once")
+        }
+        slots[idx] = .Some(pair.1)
+    }
+    slots
+}
+
+priv fn req_thunk(vm: Vm, slots: [Option<u64>], idx: u64, name: str, span: Span) -> u64 fails { JsonnetError } {
+    match slots[idx] {
+        .Some(tid) => tid,
+        .None => fail vm.make_error(.RuntimeError, span, "missing required argument '$name'"),
+    }
+}
+
+priv fn req_val(mut vm: Vm, slots: [Option<u64>], idx: u64, name: str, span: Span) -> Val fails { JsonnetError } {
+    let tid: u64 = req_thunk(vm, slots, idx, name, span)?
+    force_thunk(mut vm, tid)?
+}
+
+priv fn opt_val(mut vm: Vm, slots: [Option<u64>], idx: u64) -> Option<Val> fails { JsonnetError } {
+    if idx >= slots.len {
+        return .None
+    }
+    match slots[idx] {
+        .Some(tid) => .Some(force_thunk(mut vm, tid)?),
+        .None => .None,
+    }
+}
+
+priv fn expect_num(vm: Vm, v: Val, span: Span, ctx: str) -> f64 fails { JsonnetError } {
+    match v {
+        .Num(n) => n,
+        other => fail vm.make_error(.TypeError, span, "$ctx expects number, got ${other.type_name()}"),
+    }
+}
+
+priv fn expect_str(vm: Vm, v: Val, span: Span, ctx: str) -> str fails { JsonnetError } {
+    match v {
+        .Str(s) => s.clone(),
+        other => fail vm.make_error(.TypeError, span, "$ctx expects string, got ${other.type_name()}"),
+    }
+}
+
+priv fn expect_bool(vm: Vm, v: Val, span: Span, ctx: str) -> bool fails { JsonnetError } {
+    match v {
+        .Bool(b) => b,
+        other => fail vm.make_error(.TypeError, span, "$ctx expects boolean, got ${other.type_name()}"),
+    }
+}
+
+priv fn expect_arr(vm: Vm, v: Val, span: Span, ctx: str) -> u64 fails { JsonnetError } {
+    match v {
+        .Arr(aid) => aid,
+        other => fail vm.make_error(.TypeError, span, "$ctx expects array, got ${other.type_name()}"),
+    }
+}
+
+priv fn expect_obj(vm: Vm, v: Val, span: Span, ctx: str) -> u64 fails { JsonnetError } {
+    match v {
+        .Obj(oid) => oid,
+        other => fail vm.make_error(.TypeError, span, "$ctx expects object, got ${other.type_name()}"),
+    }
+}
+
+priv fn expect_func(vm: Vm, v: Val, span: Span, ctx: str) -> u64 fails { JsonnetError } {
+    match v {
+        .Func(fid) => fid,
+        other => fail vm.make_error(.TypeError, span, "$ctx expects function, got ${other.type_name()}"),
+    }
+}
+
+priv fn opt_keyf(mut vm: Vm, slots: [Option<u64>], idx: u64, span: Span) -> Option<u64> fails { JsonnetError } {
+    match opt_val(mut vm, slots, idx)? {
+        .None => .None,
+        .Some(.Func(fid)) => {
+            if vm.funcs[fid] is .Builtin(.Id) {
+                .None
+            } else {
+                .Some(fid)
+            }
+        },
+        .Some(other) => fail vm.make_error(.TypeError, span, "keyF expects function, got ${other.type_name()}"),
+    }
+}
+
+priv fn eval_keyf(mut vm: Vm, keyf: Option<u64>, tid: u64, span: Span) -> Val fails { JsonnetError } {
+    match keyf {
+        .None => force_thunk(mut vm, tid)?,
+        .Some(fid) => call_func_thunks(mut vm, fid, [tid], [], false, span)?,
+    }
+}
+
+/// Stable O(N log N) merge sort over `(thunk_id, key_val)` pairs using `val_compare`.
+priv fn merge_sort_keyed(
+    mut vm: Vm,
+    move items: Vec<(u64, Val)>,
+    span: Span,
+) -> Vec<(u64, Val)> fails { JsonnetError } {
+    let n: u64 = items.len()
+    if n <= 1 {
+        return items
+    }
+    let mid: u64 = n / 2
+    let left: Vec<(u64, Val)> = Vec.with_capacity(mid)
+    let right: Vec<(u64, Val)> = Vec.with_capacity(n - mid)
+    let i: u64 = 0
+    for item in move items {
+        if i < mid {
+            left.push(move item)
+        } else {
+            right.push(move item)
+        }
+        i += 1
+    }
+    let sl: Vec<(u64, Val)> = merge_sort_keyed(mut vm, move left, span)?
+    let sr: Vec<(u64, Val)> = merge_sort_keyed(mut vm, move right, span)?
+
+    let merged: Vec<(u64, Val)> = Vec.with_capacity(n)
+    let li: u64 = 0
+    let ri: u64 = 0
+    while li < sl.len() && ri < sr.len() {
+        let ord: Ordering = val_compare(mut vm, sl[li].1.clone(), sr[ri].1.clone(), span)?
+        if ord is .Greater {
+            merged.push(sr[ri].clone())
+            ri += 1
+        } else {
+            merged.push(sl[li].clone())
+            li += 1
+        }
+    }
+    while li < sl.len() {
+        merged.push(sl[li].clone())
+        li += 1
+    }
+    while ri < sr.len() {
+        merged.push(sr[ri].clone())
+        ri += 1
+    }
+    merged
+}
+
+/// Evaluate `frexp(x)` returning `(mantissa, exponent)` matching IEEE-754 `std.mantissa` / `std.exponent`.
+priv fn frexp_f64(x: f64) -> (f64, i64) {
+    if x == 0.0 {
+        return (x, 0i64)
+    }
+    let mag: f64 = x.abs()
+    let lg: f64 = mag.log2()
+    let fl: f64 = lg.floor()
+    let m: f64 = (lg - fl - 1.0).exp2()
+    let exp: i64 = (fl + 1.0).to_i64()
+    let signed_m: f64 = if x < 0.0 { -m } else { m }
+    (signed_m, exp)
+}
+
+priv fn parse_nat_base(vm: Vm, raw: str, base: u64, span: Span) -> f64 fails { JsonnetError } {
+    if raw.is_empty() {
+        fail vm.make_error(.RuntimeError, span, "empty integer string")
+    }
+    let bytes: [u8] = raw
+    let acc: f64 = 0.0
+    let base_f: f64 = base.to_f64()
+    for b in bytes {
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if base > 10 && b >= 'a' && b <= 'f' {
+            10 + (b - 'a').to_u64()
+        } else if base > 10 && b >= 'A' && b <= 'F' {
+            10 + (b - 'A').to_u64()
+        } else {
+            99
+        }
+        if d >= base {
+            fail vm.make_error(.RuntimeError, span, "\"$raw\" is not a base-$base integer")
+        }
+        acc = acc * base_f + d.to_f64()
+    }
+    acc
+}
+
+priv fn split_with_limit(s: str, sep: str, maxsplits: i64, from_right: bool, vm: Vm, span: Span) -> Vec<Val> fails { JsonnetError } {
+    if maxsplits < -1i64 {
+        fail vm.make_error(.RuntimeError, span, "maxsplits must be >= -1, got $maxsplits")
+    }
+    if sep.is_empty() {
+        fail vm.make_error(.RuntimeError, span, "split delimiter must not be empty")
+    }
+    if maxsplits == 0i64 {
+        return [Val.Str(s.clone())]
+    }
+    if maxsplits == -1i64 {
+        let parts: Vec<str> = s.split(sep)
+        let out: Vec<Val> = Vec.with_capacity(parts.len())
+        for p in move parts {
+            out.push(Val.Str(move p))
+        }
+        return out
+    }
+    let limit: u64 = maxsplits.to_u64()
+    if !from_right {
+        let out: Vec<Val> = []
+        let start: u64 = 0
+        let splits: u64 = 0
+        while splits < limit {
+            let pos: u64 = std.text.find_from(s, sep, start) catch { NotFound { .. } => std.u64.MAX }
+            if pos == std.u64.MAX {
+                break
+            }
+            out.push(Val.Str(s[start..pos].clone()))
+            start = pos + sep.len()
+            splits += 1
+        }
+        out.push(Val.Str(s[start..s.len()].clone()))
+        return out
+    }
+    // Right-to-left split
+    let rev_parts: Vec<str> = []
+    let end: u64 = s.len()
+    let splits: u64 = 0
+    while splits < limit {
+        let sub: str = s[0..end].clone()
+        let pos: u64 = std.text.rfind(sub, sep) catch { NotFound { .. } => std.u64.MAX }
+        if pos == std.u64.MAX {
+            break
+        }
+        rev_parts.push(s[pos + sep.len()..end].clone())
+        end = pos
+        splits += 1
+    }
+    rev_parts.push(s[0..end].clone())
+    let out: Vec<Val> = Vec.with_capacity(rev_parts.len())
+    let i: u64 = rev_parts.len()
+    while i > 0 {
+        i -= 1
+        out.push(Val.Str(rev_parts[i].clone()))
+    }
+    out
+}
+
+priv fn extract_char_set(mut vm: Vm, v: Val, span: Span) -> Vec<u32> fails { JsonnetError } {
+    let chars: Vec<u32> = []
+    match v {
+        .Str(s) => {
+            for ch: u32 in s.chars() {
+                chars.push(ch)
+            }
+        },
+        .Arr(aid) => {
+            let thunks: Vec<u64> = vm.arrays[aid].clone()
+            for tid in thunks {
+                let ev: Val = force_thunk(mut vm, tid)?
+                let s: str = expect_str(vm, ev, span, "stripChars")?
+                for ch: u32 in s.chars() {
+                    chars.push(ch)
+                }
+            }
+        },
+        other => fail vm.make_error(.TypeError, span, "stripChars expects string or array, got ${other.type_name()}"),
+    }
+    chars
+}
+
+priv fn char_in_vec(ch: u32, set: [u32]) -> bool {
+    for c in set {
+        if c == ch {
+            return true
+        }
+    }
+    false
+}
+
+priv fn strip_chars_impl(s: str, set: [u32], strip_left: bool, strip_right: bool) -> str {
+    let chars: Vec<u32> = []
+    for ch: u32 in s.chars() {
+        chars.push(ch)
+    }
+    let start: u64 = 0
+    let end: u64 = chars.len()
+    if strip_left {
+        while start < end && char_in_vec(chars[start], set) {
+            start += 1
+        }
+    }
+    if strip_right {
+        while end > start && char_in_vec(chars[end - 1], set) {
+            end -= 1
+        }
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in start..end {
+        push_utf8_scalar(mut buf, chars[i])
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn val_to_byte_vec(mut vm: Vm, v: Val, span: Span, ctx: str) -> Vec<u8> fails { JsonnetError } {
+    match v {
+        .Str(s) => {
+            let bytes: [u8] = s
+            bytes.to_vec()
+        },
+        .Arr(aid) => {
+            let thunks: Vec<u64> = vm.arrays[aid].clone()
+            let out: Vec<u8> = Vec.with_capacity(thunks.len())
+            for tid in thunks {
+                let ev: Val = force_thunk(mut vm, tid)?
+                let n: f64 = expect_num(vm, ev, span, ctx)?
+                if n < 0.0 || n > 255.0 || n.trunc() != n {
+                    fail vm.make_error(.RuntimeError, span, "$ctx byte value out of range 0..255: ${format_jsonnet_num(n)}")
+                }
+                out.push(n.to_u8())
+            }
+            out
+        },
+        other => fail vm.make_error(.TypeError, span, "$ctx expects string or byte array, got ${other.type_name()}"),
+    }
+}
+
+priv fn is_pruned_content(vm: Vm, v: Val) -> bool {
+    match v {
+        .Null => false,
+        .Arr(aid) => !vm.arrays[aid].is_empty(),
+        .Obj(oid) => !obj_field_names(vm, oid, false).is_empty(),
+        _ => true,
+    }
+}
+
+priv fn eval_prune(mut vm: Vm, v: Val, span: Span) -> Val fails { JsonnetError } {
+    vm.enter_stack(span)?
+    let res: Val = eval_prune_inner(mut vm, v, span) catch {
+        e => {
+            vm.leave_stack()
+            fail e
+        }
+    }
+    vm.leave_stack()
+    res
+}
+
+priv fn eval_prune_inner(mut vm: Vm, v: Val, span: Span) -> Val fails { JsonnetError } {
+    match v {
+        .Arr(aid) => {
+            let thunks: Vec<u64> = vm.arrays[aid].clone()
+            let out: Vec<Val> = []
+            for tid in thunks {
+                let elem: Val = force_thunk(mut vm, tid)?
+                let pruned: Val = eval_prune(mut vm, elem, span)?
+                if is_pruned_content(vm, pruned) {
+                    out.push(move pruned)
+                }
+            }
+            Val.Arr(vm.alloc_arr_vals(move out))
+        },
+        .Obj(oid) => {
+            run_obj_assertions(mut vm, oid)?
+            let keys: Vec<str> = obj_field_names(vm, oid, false)
+            let order: Vec<str> = []
+            let fields: std.SecureMap<str, FieldDef> = new_smap(vm.sip_key)
+            for k in move keys {
+                let fv: Val = obj_get_field(mut vm, oid, k, span)?
+                let pruned: Val = eval_prune(mut vm, fv, span)?
+                if is_pruned_content(vm, pruned) {
+                    order.push(k.clone())
+                    fields.insert(
+                        move k,
+                        FieldDef {
+                            source: .Const(move pruned),
+                            plus: false,
+                            vis: .Default,
+                            span,
+                        },
+                    )
+                }
+            }
+            let lid: u64 = vm.alloc_layer(LayerData.Fields {
+                env: 0,
+                outer_root: .None,
+                locals: [],
+                asserts: [],
+                field_order: move order,
+                fields: move fields,
+            })
+            Val.Obj(vm.alloc_obj([lid], .None))
+        },
+        other => other.clone(),
+    }
+}
+
+/// RFC 7396 JSON Merge Patch (`std.mergePatch`).
+priv fn eval_merge_patch(mut vm: Vm, target: Val, patch: Val, span: Span) -> Val fails { JsonnetError } {
+    vm.enter_stack(span)?
+    let res: Val = eval_merge_patch_inner(mut vm, target, patch, span) catch {
+        e => {
+            vm.leave_stack()
+            fail e
+        }
+    }
+    vm.leave_stack()
+    res
+}
+
+priv fn eval_merge_patch_inner(mut vm: Vm, target: Val, patch: Val, span: Span) -> Val fails { JsonnetError } {
+    let .Obj(patch_oid) = patch else {
+        return patch.clone()
+    }
+    run_obj_assertions(mut vm, patch_oid)?
+
+    let target_oid_opt: Option<u64> = match target {
+        .Obj(toid) => {
+            run_obj_assertions(mut vm, toid)?
+            .Some(toid)
+        },
+        _ => .None,
+    }
+
+    let order: Vec<str> = []
+    let fields: std.SecureMap<str, FieldDef> = new_smap(vm.sip_key)
+
+    // Keep fields from target that are not overridden by patch
+    if target_oid_opt is .Some(toid) {
+        let tkeys: Vec<str> = obj_field_names(vm, toid, false)
+        for k in move tkeys {
+            if !obj_has_field(vm, patch_oid, k, false) {
+                let tv: Val = obj_get_field(mut vm, toid, k, span)?
+                order.push(k.clone())
+                fields.insert(
+                    move k,
+                    FieldDef {
+                        source: .Const(move tv),
+                        plus: false,
+                        vis: .Default,
+                        span,
+                    },
+                )
+            }
+        }
+    }
+
+    // Apply patch fields
+    let pkeys: Vec<str> = obj_field_names(vm, patch_oid, false)
+    for k in move pkeys {
+        let pv: Val = obj_get_field(mut vm, patch_oid, k, span)?
+        if pv is .Null {
+            continue
+        }
+        let merged: Val = match target_oid_opt {
+            .Some(toid) => {
+                if obj_has_field(vm, toid, k, false) {
+                    let tv: Val = obj_get_field(mut vm, toid, k, span)?
+                    eval_merge_patch(mut vm, tv, pv, span)?
+                } else {
+                    let empty_lid: u64 = vm.alloc_layer(LayerData.Fields {
+                        env: 0,
+                        outer_root: .None,
+                        locals: [],
+                        asserts: [],
+                        field_order: [],
+                        fields: new_smap(vm.sip_key),
+                    })
+                    let empty_obj: Val = Val.Obj(vm.alloc_obj([empty_lid], .None))
+                    eval_merge_patch(mut vm, empty_obj, pv, span)?
+                }
+            },
+            .None => {
+                let empty_lid: u64 = vm.alloc_layer(LayerData.Fields {
+                    env: 0,
+                    outer_root: .None,
+                    locals: [],
+                    asserts: [],
+                    field_order: [],
+                    fields: new_smap(vm.sip_key),
+                })
+                let empty_obj: Val = Val.Obj(vm.alloc_obj([empty_lid], .None))
+                eval_merge_patch(mut vm, empty_obj, pv, span)?
+            },
+        }
+        order.push(k.clone())
+        fields.insert(
+            move k,
+            FieldDef {
+                source: .Const(move merged),
+                plus: false,
+                vis: .Default,
+                span,
+            },
+        )
+    }
+
+    let lid: u64 = vm.alloc_layer(LayerData.Fields {
+        env: 0,
+        outer_root: .None,
+        locals: [],
+        asserts: [],
+        field_order: move order,
+        fields: move fields,
+    })
+    Val.Obj(vm.alloc_obj([lid], .None))
+}
+
+priv fn deep_join_buf(mut vm: Vm, v: Val, mut out: str, span: Span) fails { JsonnetError } {
+    match v {
+        .Str(s) => out.push(s),
+        .Arr(aid) => {
+            let thunks: Vec<u64> = vm.arrays[aid].clone()
+            for tid in thunks {
+                let elem: Val = force_thunk(mut vm, tid)?
+                deep_join_buf(mut vm, elem, mut out, span)?
+            }
+        },
+        other => fail vm.make_error(.TypeError, span, "std.deepJoin expects string or array, got ${other.type_name()}"),
+    }
+}
+
+priv fn flatten_deep_buf(mut vm: Vm, v: Val, mut out: Vec<Val>, span: Span) fails { JsonnetError } {
+    match v {
+        .Arr(aid) => {
+            let thunks: Vec<u64> = vm.arrays[aid].clone()
+            for tid in thunks {
+                let elem: Val = force_thunk(mut vm, tid)?
+                flatten_deep_buf(mut vm, elem, mut out, span)?
+            }
+        },
+        other => out.push(other.clone()),
+    }
+}
+
+/// Dispatch any `std.*` builtin invocation.
+pub fn call_builtin(
+    mut vm: Vm,
+    bid: BuiltinId,
+    move pos_thunks: Vec<u64>,
+    move named_thunks: Vec<(str, u64)>,
+    span: Span,
+) -> Val fails { JsonnetError } {
+    let pnames: Vec<str> = builtin_param_names(bid)
+    let slots: Vec<Option<u64>> = bind_builtin_args(vm, pnames.view_of(), move pos_thunks, move named_thunks, span)?
+    let sv: [Option<u64>] = slots.view_of()
+
+    match bid {
+        // --- Types & Introspection ---
+        .Id => req_val(mut vm, sv, 0, "x", span)?,
+        .Type => {
+            let v: Val = req_val(mut vm, sv, 0, "x", span)?
+            Val.Str(v.type_name())
+        },
+        .Length => {
+            let v: Val = req_val(mut vm, sv, 0, "x", span)?
+            match v {
+                .Str(s) => {
+                    let c: u64 = 0
+                    for _ in s.chars() { c += 1 }
+                    Val.Num(c.to_f64())
+                },
+                .Arr(aid) => Val.Num(vm.arrays[aid].len().to_f64()),
+                .Obj(oid) => Val.Num(obj_field_names(vm, oid, false).len().to_f64()),
+                .Func(fid) => {
+                    let n: u64 = match vm.funcs[fid] {
+                        .Closure { params, .. } => params.len(),
+                        .Builtin(b) => builtin_param_names(b).len(),
+                    }
+                    Val.Num(n.to_f64())
+                },
+                other => fail vm.make_error(.TypeError, span, "std.length does not operate on ${other.type_name()}"),
+            }
+        },
+        .IsString => Val.Bool(req_val(mut vm, sv, 0, "v", span)? is .Str(_)),
+        .IsNumber => Val.Bool(req_val(mut vm, sv, 0, "v", span)? is .Num(_)),
+        .IsBoolean => Val.Bool(req_val(mut vm, sv, 0, "v", span)? is .Bool(_)),
+        .IsObject => Val.Bool(req_val(mut vm, sv, 0, "v", span)? is .Obj(_)),
+        .IsArray => Val.Bool(req_val(mut vm, sv, 0, "v", span)? is .Arr(_)),
+        .IsFunction => Val.Bool(req_val(mut vm, sv, 0, "v", span)? is .Func(_)),
+        .IsNull => Val.Bool(req_val(mut vm, sv, 0, "v", span)? is .Null),
+        .Equals => {
+            let a: Val = req_val(mut vm, sv, 0, "a", span)?
+            let b: Val = req_val(mut vm, sv, 1, "b", span)?
+            Val.Bool(val_equals(mut vm, a, b, span)?)
+        },
+        .PrimitiveEquals => {
+            let x: Val = req_val(mut vm, sv, 0, "x", span)?
+            let y: Val = req_val(mut vm, sv, 1, "y", span)?
+            if x.type_name() != y.type_name() {
+                return Val.Bool(false)
+            }
+            match (x, y) {
+                (.Null, .Null) => Val.Bool(true),
+                (.Bool(a), .Bool(b)) => Val.Bool(a == b),
+                (.Num(a), .Num(b)) => Val.Bool(a == b),
+                (.Str(a), .Str(b)) => Val.Bool(a == b),
+                (a, _) => fail vm.make_error(.TypeError, span, "primitiveEquals operates on primitive types, got ${a.type_name()}"),
+            }
+        },
+        .AssertEqual => {
+            let a: Val = req_val(mut vm, sv, 0, "a", span)?
+            let b: Val = req_val(mut vm, sv, 1, "b", span)?
+            if val_equals(mut vm, a, b, span)? {
+                return Val.Bool(true)
+            }
+            let sa: str = manifest_json(mut vm, a, .Std, "  ", "\n", ": ", span) catch { JsonnetError { .. } => "<unmanifestable>" }
+            let sb: str = manifest_json(mut vm, b, .Std, "  ", "\n", ": ", span) catch { JsonnetError { .. } => "<unmanifestable>" }
+            fail vm.make_error(.AssertFailed, span, "assertion failed: A != B\nA: $sa\nB: $sb")
+        },
+        .ExtVar => {
+            let name: str = expect_str(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.extVar")?
+            let .Some(tid) = vm.ext_vars.get_cloned_str(name) else {
+                fail vm.make_error(.UndefinedVar, span, "undefined external variable: $name")
+            }
+            force_thunk(mut vm, tid)?
+        },
+        .Trace => {
+            let msg_v: Val = req_val(mut vm, sv, 0, "str", span)?
+            let msg_s: str = val_to_string(mut vm, msg_v, span)?
+            vm.traces.push(move msg_s)
+            match sv[1] {
+                .Some(rtid) => force_thunk(mut vm, rtid)?,
+                .None => msg_v,
+            }
+        },
+        .Xor => {
+            let x: bool = expect_bool(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.xor")?
+            let y: bool = expect_bool(vm, req_val(mut vm, sv, 1, "y", span)?, span, "std.xor")?
+            Val.Bool(x != y)
+        },
+        .Xnor => {
+            let x: bool = expect_bool(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.xnor")?
+            let y: bool = expect_bool(vm, req_val(mut vm, sv, 1, "y", span)?, span, "std.xnor")?
+            Val.Bool(x == y)
+        },
+
+        // --- Math ---
+        .Abs => Val.Num(expect_num(vm, req_val(mut vm, sv, 0, "n", span)?, span, "std.abs")?.abs()),
+        .Sign => {
+            let n: f64 = expect_num(vm, req_val(mut vm, sv, 0, "n", span)?, span, "std.sign")?
+            Val.Num(if n > 0.0 { 1.0 } else if n < 0.0 { -1.0 } else { 0.0 })
+        },
+        .Floor => Val.Num(expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.floor")?.floor()),
+        .Ceil => Val.Num(expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.ceil")?.ceil()),
+        .Round => Val.Num(expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.round")?.round()),
+        .Max => {
+            let a: f64 = expect_num(vm, req_val(mut vm, sv, 0, "a", span)?, span, "std.max")?
+            let b: f64 = expect_num(vm, req_val(mut vm, sv, 1, "b", span)?, span, "std.max")?
+            Val.Num(a.max(b))
+        },
+        .Min => {
+            let a: f64 = expect_num(vm, req_val(mut vm, sv, 0, "a", span)?, span, "std.min")?
+            let b: f64 = expect_num(vm, req_val(mut vm, sv, 1, "b", span)?, span, "std.min")?
+            Val.Num(a.min(b))
+        },
+        .Clamp => {
+            let x: f64 = expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.clamp")?
+            let lo: f64 = expect_num(vm, req_val(mut vm, sv, 1, "minVal", span)?, span, "std.clamp")?
+            let hi: f64 = expect_num(vm, req_val(mut vm, sv, 2, "maxVal", span)?, span, "std.clamp")?
+            if lo > hi {
+                fail vm.make_error(.RuntimeError, span, "std.clamp requires minVal <= maxVal")
+            }
+            Val.Num(x.clamp(lo, hi))
+        },
+        .Mod => {
+            let a: Val = req_val(mut vm, sv, 0, "a", span)?
+            let b: Val = req_val(mut vm, sv, 1, "b", span)?
+            match (a, b) {
+                (.Num(x), .Num(y)) => {
+                    if y == 0.0 {
+                        fail vm.make_error(.RuntimeError, span, "division by zero")
+                    }
+                    check_finite(vm, x % y, span)?
+                },
+                (.Str(fmt), vals) => Val.Str(format_string(mut vm, fmt, vals, span)?),
+                (x, y) => fail vm.make_error(.TypeError, span, "std.mod does not operate on ${x.type_name()} and ${y.type_name()}"),
+            }
+        },
+        .Modulo => {
+            let x: f64 = expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.modulo")?
+            let y: f64 = expect_num(vm, req_val(mut vm, sv, 1, "y", span)?, span, "std.modulo")?
+            if y == 0.0 {
+                fail vm.make_error(.RuntimeError, span, "division by zero")
+            }
+            check_finite(vm, x % y, span)?
+        },
+        .Pow => {
+            let x: f64 = expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.pow")?
+            let n: f64 = expect_num(vm, req_val(mut vm, sv, 1, "n", span)?, span, "std.pow")?
+            check_finite(vm, x.pow(n), span)?
+        },
+        .Sqrt => {
+            let x: f64 = expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.sqrt")?
+            if x < 0.0 {
+                fail vm.make_error(.InvalidNumber, span, "std.sqrt of negative number")
+            }
+            check_finite(vm, x.sqrt(), span)?
+        },
+        .Log => {
+            let x: f64 = expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.log")?
+            check_finite(vm, x.ln(), span)?
+        },
+        .Log2 => {
+            let x: f64 = expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.log2")?
+            check_finite(vm, x.log2(), span)?
+        },
+        .Log10 => {
+            let x: f64 = expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.log10")?
+            check_finite(vm, x.log10(), span)?
+        },
+        .Exp => {
+            let x: f64 = expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.exp")?
+            check_finite(vm, x.exp(), span)?
+        },
+        .Sin => check_finite(vm, expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.sin")?.sin(), span)?,
+        .Cos => check_finite(vm, expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.cos")?.cos(), span)?,
+        .Tan => check_finite(vm, expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.tan")?.tan(), span)?,
+        .Asin => check_finite(vm, expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.asin")?.asin(), span)?,
+        .Acos => check_finite(vm, expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.acos")?.acos(), span)?,
+        .Atan => check_finite(vm, expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.atan")?.atan(), span)?,
+        .Atan2 => {
+            let y: f64 = expect_num(vm, req_val(mut vm, sv, 0, "y", span)?, span, "std.atan2")?
+            let x: f64 = expect_num(vm, req_val(mut vm, sv, 1, "x", span)?, span, "std.atan2")?
+            check_finite(vm, y.atan2(x), span)?
+        },
+        .Hypot => {
+            let x: f64 = expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.hypot")?
+            let y: f64 = expect_num(vm, req_val(mut vm, sv, 1, "y", span)?, span, "std.hypot")?
+            check_finite(vm, x.hypot(y), span)?
+        },
+        .Mantissa => {
+            let x: f64 = expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.mantissa")?
+            let (m, _) = frexp_f64(x)
+            Val.Num(m)
+        },
+        .Exponent => {
+            let x: f64 = expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.exponent")?
+            let (_, e) = frexp_f64(x)
+            Val.Num(e.to_f64())
+        },
+        .Deg2Rad => {
+            let x: f64 = expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.deg2rad")?
+            check_finite(vm, x * (std.f64.PI / 180.0), span)?
+        },
+        .Rad2Deg => {
+            let x: f64 = expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.rad2deg")?
+            check_finite(vm, x * (180.0 / std.f64.PI), span)?
+        },
+        .IsEven => {
+            let x: f64 = expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.isEven")?
+            Val.Bool(x.round() % 2.0 == 0.0)
+        },
+        .IsOdd => {
+            let x: f64 = expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.isOdd")?
+            Val.Bool(x.round().abs() % 2.0 == 1.0)
+        },
+        .IsInteger => {
+            let x: f64 = expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.isInteger")?
+            Val.Bool(x.round() == x)
+        },
+        .IsDecimal => {
+            let x: f64 = expect_num(vm, req_val(mut vm, sv, 0, "x", span)?, span, "std.isDecimal")?
+            Val.Bool(x.round() != x)
+        },
+        .Sum => {
+            let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.sum")?
+            let thunks: Vec<u64> = vm.arrays[aid].clone()
+            let acc: f64 = 0.0
+            for tid in thunks {
+                let n: f64 = expect_num(vm, force_thunk(mut vm, tid)?, span, "std.sum")?
+                acc += n
+            }
+            check_finite(vm, acc, span)?
+        },
+        .Avg => {
+            let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.avg")?
+            let thunks: Vec<u64> = vm.arrays[aid].clone()
+            if thunks.is_empty() {
+                match sv[1] {
+                    .Some(etid) => return force_thunk(mut vm, etid)?,
+                    .None => fail vm.make_error(.RuntimeError, span, "std.avg expected non-empty array"),
+                }
+            }
+            let acc: f64 = 0.0
+            for tid in thunks {
+                let n: f64 = expect_num(vm, force_thunk(mut vm, tid)?, span, "std.avg")?
+                acc += n
+            }
+            check_finite(vm, acc / thunks.len().to_f64(), span)?
+        },
+
+        // --- Strings, Formatting, Escaping, Parsing, Encoding, Crypto ---
+        .Format => {
+            let fmt: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.format")?
+            let vals: Val = req_val(mut vm, sv, 1, "vals", span)?
+            Val.Str(format_string(mut vm, fmt, vals, span)?)
+        },
+        .ToString => {
+            let v: Val = req_val(mut vm, sv, 0, "a", span)?
+            Val.Str(val_to_string(mut vm, v, span)?)
+        },
+        .Codepoint => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.codepoint")?
+            let count: u64 = 0
+            let first: u32 = 0
+            for ch: u32 in s.chars() {
+                if count == 0 { first = ch }
+                count += 1
+            }
+            if count != 1 {
+                fail vm.make_error(.RuntimeError, span, "std.codepoint expects single-character string, got length $count")
+            }
+            Val.Num(first.to_f64())
+        },
+        .Char => {
+            let n: f64 = expect_num(vm, req_val(mut vm, sv, 0, "n", span)?, span, "std.char")?
+            let cp: i64 = n.trunc().to_i64()
+            if cp < 0i64 || cp > 0x10FFFFi64 || (cp >= 0xD800i64 && cp <= 0xDFFFi64) {
+                fail vm.make_error(.RuntimeError, span, "invalid Unicode codepoint: $cp")
+            }
+            Val.Str(std.text.from_scalar(cp.to_u32()))
+        },
+        .Substr => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.substr")?
+            let from_f: f64 = expect_num(vm, req_val(mut vm, sv, 1, "from", span)?, span, "std.substr")?
+            let len_f: f64 = expect_num(vm, req_val(mut vm, sv, 2, "len", span)?, span, "std.substr")?
+            if from_f < 0.0 || from_f.trunc() != from_f {
+                fail vm.make_error(.RuntimeError, span, "std.substr 'from' must be non-negative integer")
+            }
+            if len_f < 0.0 || len_f.trunc() != len_f {
+                fail vm.make_error(.RuntimeError, span, "std.substr 'len' must be non-negative integer")
+            }
+            let from_u: u64 = from_f.to_u64()
+            let len_u: u64 = len_f.to_u64()
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let ci: u64 = 0
+            let taken: u64 = 0
+            for ch: u32 in s.chars() {
+                if ci >= from_u {
+                    if taken >= len_u {
+                        break
+                    }
+                    push_utf8_scalar(mut buf, ch)
+                    taken += 1
+                }
+                ci += 1
+            }
+            let out: str = std.text.from_utf8_lossy(buf.view_of())
+            Val.Str(move out)
+        },
+        .StartsWith => {
+            let a: Val = req_val(mut vm, sv, 0, "a", span)?
+            let b: Val = req_val(mut vm, sv, 1, "b", span)?
+            match (a, b) {
+                (.Str(sa), .Str(sb)) => Val.Bool(sa.starts_with(sb)),
+                (.Arr(aa), .Arr(ab)) => {
+                    let ta: Vec<u64> = vm.arrays[aa].clone()
+                    let tb: Vec<u64> = vm.arrays[ab].clone()
+                    if tb.len() > ta.len() {
+                        return Val.Bool(false)
+                    }
+                    for i in 0..tb.len() {
+                        let va: Val = force_thunk(mut vm, ta[i])?
+                        let vb: Val = force_thunk(mut vm, tb[i])?
+                        if !val_equals(mut vm, va, vb, span)? {
+                            return Val.Bool(false)
+                        }
+                    }
+                    Val.Bool(true)
+                },
+                _ => fail vm.make_error(.TypeError, span, "std.startsWith expects two strings or two arrays"),
+            }
+        },
+        .EndsWith => {
+            let a: Val = req_val(mut vm, sv, 0, "a", span)?
+            let b: Val = req_val(mut vm, sv, 1, "b", span)?
+            match (a, b) {
+                (.Str(sa), .Str(sb)) => Val.Bool(sa.ends_with(sb)),
+                (.Arr(aa), .Arr(ab)) => {
+                    let ta: Vec<u64> = vm.arrays[aa].clone()
+                    let tb: Vec<u64> = vm.arrays[ab].clone()
+                    if tb.len() > ta.len() {
+                        return Val.Bool(false)
+                    }
+                    let off: u64 = ta.len() - tb.len()
+                    for i in 0..tb.len() {
+                        let va: Val = force_thunk(mut vm, ta[off + i])?
+                        let vb: Val = force_thunk(mut vm, tb[i])?
+                        if !val_equals(mut vm, va, vb, span)? {
+                            return Val.Bool(false)
+                        }
+                    }
+                    Val.Bool(true)
+                },
+                _ => fail vm.make_error(.TypeError, span, "std.endsWith expects two strings or two arrays"),
+            }
+        },
+        .AsciiLower => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.asciiLower")?
+            let bytes: [u8] = s
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len)
+            for b in bytes {
+                if b >= 'A' && b <= 'Z' {
+                    buf.push_byte(b + 32u8)
+                } else {
+                    buf.push_byte(b)
+                }
+            }
+            let out: str = std.text.from_utf8_lossy(buf.view_of())
+            Val.Str(move out)
+        },
+        .AsciiUpper => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.asciiUpper")?
+            let bytes: [u8] = s
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len)
+            for b in bytes {
+                if b >= 'a' && b <= 'z' {
+                    buf.push_byte(b - 32u8)
+                } else {
+                    buf.push_byte(b)
+                }
+            }
+            let out: str = std.text.from_utf8_lossy(buf.view_of())
+            Val.Str(move out)
+        },
+        .StrReplace => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.strReplace")?
+            let from: str = expect_str(vm, req_val(mut vm, sv, 1, "from", span)?, span, "std.strReplace")?
+            let to: str = expect_str(vm, req_val(mut vm, sv, 2, "to", span)?, span, "std.strReplace")?
+            if from.is_empty() {
+                fail vm.make_error(.RuntimeError, span, "'from' string must not be zero length")
+            }
+            Val.Str(s.replace(from, to))
+        },
+        .Split => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.split")?
+            let c: str = expect_str(vm, req_val(mut vm, sv, 1, "c", span)?, span, "std.split")?
+            let parts: Vec<Val> = split_with_limit(s, c, -1i64, false, vm, span)?
+            Val.Arr(vm.alloc_arr_vals(move parts))
+        },
+        .SplitLimit => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.splitLimit")?
+            let c: str = expect_str(vm, req_val(mut vm, sv, 1, "c", span)?, span, "std.splitLimit")?
+            let lim: f64 = expect_num(vm, req_val(mut vm, sv, 2, "maxsplits", span)?, span, "std.splitLimit")?
+            let parts: Vec<Val> = split_with_limit(s, c, lim.trunc().to_i64(), false, vm, span)?
+            Val.Arr(vm.alloc_arr_vals(move parts))
+        },
+        .SplitLimitR => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.splitLimitR")?
+            let c: str = expect_str(vm, req_val(mut vm, sv, 1, "c", span)?, span, "std.splitLimitR")?
+            let lim: f64 = expect_num(vm, req_val(mut vm, sv, 2, "maxsplits", span)?, span, "std.splitLimitR")?
+            let parts: Vec<Val> = split_with_limit(s, c, lim.trunc().to_i64(), true, vm, span)?
+            Val.Arr(vm.alloc_arr_vals(move parts))
+        },
+        .Join => {
+            let sep: Val = req_val(mut vm, sv, 0, "sep", span)?
+            let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 1, "arr", span)?, span, "std.join")?
+            let thunks: Vec<u64> = vm.arrays[aid].clone()
+            match sep {
+                .Str(sep_s) => {
+                    let out: str = ""
+                    let first: bool = true
+                    for tid in thunks {
+                        let item: Val = force_thunk(mut vm, tid)?
+                        match item {
+                            .Null => {},
+                            .Str(s) => {
+                                if !first { out.push(sep_s) }
+                                first = false
+                                out.push(s)
+                            },
+                            _ => fail vm.make_error(.TypeError, span, "in std.join all items should be strings"),
+                        }
+                    }
+                    Val.Str(move out)
+                },
+                .Arr(sep_aid) => {
+                    let sep_thunks: Vec<u64> = vm.arrays[sep_aid].clone()
+                    let out: Vec<u64> = []
+                    let first: bool = true
+                    for tid in thunks {
+                        let item: Val = force_thunk(mut vm, tid)?
+                        match item {
+                            .Null => {},
+                            .Arr(sub_aid) => {
+                                if !first {
+                                    for st in sep_thunks { out.push(st) }
+                                }
+                                first = false
+                                let sub_t: Vec<u64> = vm.arrays[sub_aid].clone()
+                                for st in sub_t { out.push(st) }
+                            },
+                            _ => fail vm.make_error(.TypeError, span, "in std.join all items should be arrays"),
+                        }
+                    }
+                    Val.Arr(vm.alloc_arr(move out))
+                },
+                other => fail vm.make_error(.TypeError, span, "std.join separator must be string or array, got ${other.type_name()}"),
+            }
+        },
+        .DeepJoin => {
+            let v: Val = req_val(mut vm, sv, 0, "arr", span)?
+            let out: str = ""
+            deep_join_buf(mut vm, v, mut out, span)?
+            Val.Str(move out)
+        },
+        .Lines => {
+            let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.lines")?
+            let thunks: Vec<u64> = vm.arrays[aid].clone()
+            let out: str = ""
+            for tid in thunks {
+                let item: Val = force_thunk(mut vm, tid)?
+                match item {
+                    .Null => {},
+                    .Str(s) => {
+                        out.push(s)
+                        out.push("\n")
+                    },
+                    _ => fail vm.make_error(.TypeError, span, "in std.lines all items should be strings"),
+                }
+            }
+            Val.Str(move out)
+        },
+        .StringChars => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.stringChars")?
+            let out: Vec<Val> = []
+            for ch: u32 in s.chars() {
+                out.push(Val.Str(std.text.from_scalar(ch)))
+            }
+            Val.Arr(vm.alloc_arr_vals(move out))
+        },
+        .FindSubstr => {
+            let pat: str = expect_str(vm, req_val(mut vm, sv, 0, "pat", span)?, span, "std.findSubstr")?
+            let s: str = expect_str(vm, req_val(mut vm, sv, 1, "str", span)?, span, "std.findSubstr")?
+            if pat.is_empty() || s.is_empty() || pat.len() > s.len() {
+                return Val.Arr(vm.alloc_arr([]))
+            }
+            let out: Vec<Val> = []
+            let byte_pos: u64 = 0
+            let char_idx: u64 = 0
+            let max_pos: u64 = s.len() - pat.len()
+            while byte_pos <= max_pos {
+                if std.text.matches_at(s, byte_pos, pat) {
+                    out.push(Val.Num(char_idx.to_f64()))
+                }
+                let dec = std.text.decode_char(s, byte_pos)
+                if dec.len == 0 { break }
+                byte_pos += dec.len
+                char_idx += 1
+            }
+            Val.Arr(vm.alloc_arr_vals(move out))
+        },
+        .IsEmpty => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.isEmpty")?
+            Val.Bool(s.is_empty())
+        },
+        .EqualsIgnoreCase => {
+            let a: str = expect_str(vm, req_val(mut vm, sv, 0, "str1", span)?, span, "std.equalsIgnoreCase")?
+            let b: str = expect_str(vm, req_val(mut vm, sv, 1, "str2", span)?, span, "std.equalsIgnoreCase")?
+            Val.Bool(eq_ascii_ci(a, b))
+        },
+        .StripChars => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.stripChars")?
+            let cset: Vec<u32> = extract_char_set(mut vm, req_val(mut vm, sv, 1, "chars", span)?, span)?
+            Val.Str(strip_chars_impl(s, cset.view_of(), true, true))
+        },
+        .LstripChars => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.lstripChars")?
+            let cset: Vec<u32> = extract_char_set(mut vm, req_val(mut vm, sv, 1, "chars", span)?, span)?
+            Val.Str(strip_chars_impl(s, cset.view_of(), true, false))
+        },
+        .RstripChars => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.rstripChars")?
+            let cset: Vec<u32> = extract_char_set(mut vm, req_val(mut vm, sv, 1, "chars", span)?, span)?
+            Val.Str(strip_chars_impl(s, cset.view_of(), false, true))
+        },
+        .Trim => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.trim")?
+            let ws: Vec<u32> = [0x20u32, 0x09u32, 0x0Au32, 0x0Cu32, 0x0Du32, 0x85u32, 0xA0u32]
+            Val.Str(strip_chars_impl(s, ws.view_of(), true, true))
+        },
+        .ResolvePath => {
+            let f: str = expect_str(vm, req_val(mut vm, sv, 0, "f", span)?, span, "std.resolvePath")?
+            let r: str = expect_str(vm, req_val(mut vm, sv, 1, "r", span)?, span, "std.resolvePath")?
+            let pos: u64 = std.text.rfind(f, "/") catch { NotFound { .. } => std.u64.MAX }
+            if pos == std.u64.MAX {
+                Val.Str(move r)
+            } else {
+                let out: str = f[0..pos + 1].clone()
+                out.push(r)
+                Val.Str(move out)
+            }
+        },
+        .EscapeStringJson => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str_", span)?, span, "std.escapeStringJson")?
+            Val.Str(escape_json_str(s))
+        },
+        .EscapeStringPython => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.escapeStringPython")?
+            Val.Str(escape_json_str(s))
+        },
+        .EscapeStringBash => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str_", span)?, span, "std.escapeStringBash")?
+            Val.Str(escape_string_bash(s))
+        },
+        .EscapeStringDollars => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str_", span)?, span, "std.escapeStringDollars")?
+            Val.Str(escape_string_dollars(s))
+        },
+        .EscapeStringXml => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str_", span)?, span, "std.escapeStringXML")?
+            Val.Str(escape_string_xml(s))
+        },
+        .ParseInt => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.parseInt")?
+            let sign: f64 = 1.0
+            let raw: str = if s.starts_with("-") {
+                sign = -1.0
+                s[1..s.len()].clone()
+            } else if s.starts_with("+") {
+                s[1..s.len()].clone()
+            } else {
+                s
+            }
+            let n: f64 = parse_nat_base(vm, raw, 10, span)?
+            check_finite(vm, n * sign, span)?
+        },
+        .ParseOctal => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.parseOctal")?
+            check_finite(vm, parse_nat_base(vm, s, 8, span)?, span)?
+        },
+        .ParseHex => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.parseHex")?
+            check_finite(vm, parse_nat_base(vm, s, 16, span)?, span)?
+        },
+        .ParseJson => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.parseJson")?
+            let parsed: Value = Value.from_json(s) catch {
+                e => fail vm.make_error(.RuntimeError, span, "std.parseJson failed: ${e.message}")
+            }
+            val_from_value(mut vm, move parsed)
+        },
+        .ManifestJson => {
+            let v: Val = req_val(mut vm, sv, 0, "value", span)?
+            Val.Str(manifest_json(mut vm, v, .Std, "    ", "\n", ": ", span)?)
+        },
+        .ManifestJsonEx => {
+            let v: Val = req_val(mut vm, sv, 0, "value", span)?
+            let ind: str = expect_str(vm, req_val(mut vm, sv, 1, "indent", span)?, span, "std.manifestJsonEx")?
+            let nl: str = match opt_val(mut vm, sv, 2)? {
+                .Some(nv) => expect_str(vm, nv, span, "std.manifestJsonEx newline")?,
+                .None => "\n",
+            }
+            let sep: str = match opt_val(mut vm, sv, 3)? {
+                .Some(kv) => expect_str(vm, kv, span, "std.manifestJsonEx key_val_sep")?,
+                .None => ": ",
+            }
+            Val.Str(manifest_json(mut vm, v, .Std, ind, nl, sep, span)?)
+        },
+        .ManifestJsonMinified => {
+            let v: Val = req_val(mut vm, sv, 0, "value", span)?
+            Val.Str(manifest_json(mut vm, v, .Minify, "", "\n", ":", span)?)
+        },
+        .ManifestYamlDoc => {
+            let v: Val = req_val(mut vm, sv, 0, "value", span)?
+            let ind_arr: bool = match opt_val(mut vm, sv, 1)? {
+                .Some(iv) => expect_bool(vm, iv, span, "std.manifestYamlDoc indent_array_in_object")?,
+                .None => false,
+            }
+            let quote_keys: bool = match opt_val(mut vm, sv, 2)? {
+                .Some(qv) => expect_bool(vm, qv, span, "std.manifestYamlDoc quote_keys")?,
+                .None => true,
+            }
+            Val.Str(manifest_yaml_doc(
+                mut vm,
+                v,
+                YamlOptions { indent_array_in_object: ind_arr, quote_keys, quote_values: true, c_document_end: true },
+                span,
+            )?)
+        },
+        .ManifestYamlStream => {
+            let v: Val = req_val(mut vm, sv, 0, "value", span)?
+            let ind_arr: bool = match opt_val(mut vm, sv, 1)? {
+                .Some(iv) => expect_bool(vm, iv, span, "std.manifestYamlStream indent_array_in_object")?,
+                .None => false,
+            }
+            let c_doc_end: bool = match opt_val(mut vm, sv, 2)? {
+                .Some(cv) => expect_bool(vm, cv, span, "std.manifestYamlStream c_document_end")?,
+                .None => true,
+            }
+            let quote_keys: bool = match opt_val(mut vm, sv, 3)? {
+                .Some(qv) => expect_bool(vm, qv, span, "std.manifestYamlStream quote_keys")?,
+                .None => true,
+            }
+            Val.Str(manifest_yaml_stream(
+                mut vm,
+                v,
+                YamlOptions { indent_array_in_object: ind_arr, quote_keys, quote_values: true, c_document_end: c_doc_end },
+                span,
+            )?)
+        },
+        .ManifestIni => {
+            let v: Val = req_val(mut vm, sv, 0, "ini", span)?
+            Val.Str(manifest_ini(mut vm, v, span)?)
+        },
+        .ManifestToml => {
+            let v: Val = req_val(mut vm, sv, 0, "value", span)?
+            Val.Str(manifest_toml_ex(mut vm, v, "  ", span)?)
+        },
+        .ManifestTomlEx => {
+            let v: Val = req_val(mut vm, sv, 0, "value", span)?
+            let ind: str = expect_str(vm, req_val(mut vm, sv, 1, "indent", span)?, span, "std.manifestTomlEx")?
+            Val.Str(manifest_toml_ex(mut vm, v, ind, span)?)
+        },
+        .ManifestPython => {
+            let v: Val = req_val(mut vm, sv, 0, "v", span)?
+            Val.Str(manifest_python(mut vm, v, span)?)
+        },
+        .ManifestPythonVars => {
+            let v: Val = req_val(mut vm, sv, 0, "conf", span)?
+            Val.Str(manifest_python_vars(mut vm, v, span)?)
+        },
+        .ManifestXmlJsonml => {
+            let v: Val = req_val(mut vm, sv, 0, "value", span)?
+            Val.Str(manifest_xml_jsonml(mut vm, v, span)?)
+        },
+        .EncodeUtf8 => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.encodeUTF8")?
+            let bytes: [u8] = s
+            let out: Vec<Val> = Vec.with_capacity(bytes.len)
+            for b in bytes {
+                out.push(Val.Num(b.to_f64()))
+            }
+            Val.Arr(vm.alloc_arr_vals(move out))
+        },
+        .DecodeUtf8 => {
+            let raw_v: Val = req_val(mut vm, sv, 0, "arr", span)?
+            let lossy: bool = match opt_val(mut vm, sv, 1)? {
+                .Some(lv) => expect_bool(vm, lv, span, "std.decodeUTF8 lossy")?,
+                .None => false,
+            }
+            let bytes: Vec<u8> = val_to_byte_vec(mut vm, raw_v, span, "std.decodeUTF8")?
+            let s: str = if lossy {
+                std.text.from_utf8_lossy(bytes.view_of())
+            } else {
+                std.text.from_utf8_slice(bytes.view_of()) catch {
+                    _ => fail vm.make_error(.RuntimeError, span, "std.decodeUTF8: invalid UTF-8 bytes")
+                }
+            }
+            Val.Str(move s)
+        },
+        .Base64 => {
+            let v: Val = req_val(mut vm, sv, 0, "input", span)?
+            let bytes: Vec<u8> = val_to_byte_vec(mut vm, v, span, "std.base64")?
+            Val.Str(std.enc.base64_str(bytes.view_of(), .Standard))
+        },
+        .Base64DecodeBytes => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.base64DecodeBytes")?
+            let sb: [u8] = s
+            let decoded: Vec<u8> = std.enc.base64_decode_vec(sb, .Standard) catch {
+                _ => fail vm.make_error(.RuntimeError, span, "std.base64DecodeBytes: invalid base64")
+            }
+            let out: Vec<Val> = Vec.with_capacity(decoded.len())
+            for b in decoded {
+                out.push(Val.Num(b.to_f64()))
+            }
+            Val.Arr(vm.alloc_arr_vals(move out))
+        },
+        .Base64Decode => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.base64Decode")?
+            let lossy: bool = match opt_val(mut vm, sv, 1)? {
+                .Some(lv) => expect_bool(vm, lv, span, "std.base64Decode lossy")?,
+                .None => false,
+            }
+            let sb: [u8] = s
+            let decoded: Vec<u8> = std.enc.base64_decode_vec(sb, .Standard) catch {
+                _ => fail vm.make_error(.RuntimeError, span, "std.base64Decode: invalid base64")
+            }
+            let out: str = if lossy {
+                std.text.from_utf8_lossy(decoded.view_of())
+            } else {
+                std.text.from_utf8_slice(decoded.view_of()) catch {
+                    _ => fail vm.make_error(.RuntimeError, span, "std.base64Decode: invalid UTF-8 output")
+                }
+            }
+            Val.Str(move out)
+        },
+        .Md5 => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "s", span)?, span, "std.md5")?
+            let bytes: [u8] = s
+            let dig: [u8; 16] = std.crypto.md5(bytes)
+            Val.Str(std.enc.hex_str(dig))
+        },
+        .Sha1 => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.sha1")?
+            let bytes: [u8] = s
+            let dig: [u8; 20] = std.crypto.sha1(bytes)
+            Val.Str(std.enc.hex_str(dig))
+        },
+        .Sha256 => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.sha256")?
+            let bytes: [u8] = s
+            let dig: [u8; 32] = std.crypto.sha256(bytes)
+            Val.Str(std.enc.hex_str(dig))
+        },
+        .Sha512 => {
+            let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.sha512")?
+            let bytes: [u8] = s
+            let dig: [u8; 64] = std.crypto.sha512(bytes)
+            Val.Str(std.enc.hex_str(dig))
+        },
+
+        // --- Arrays & Sets ---
+        .MakeArray => {
+            let sz_f: f64 = expect_num(vm, req_val(mut vm, sv, 0, "sz", span)?, span, "std.makeArray")?
+            let fid: u64 = expect_func(vm, req_val(mut vm, sv, 1, "func", span)?, span, "std.makeArray")?
+            if sz_f < 0.0 || sz_f.trunc() != sz_f {
+                fail vm.make_error(.RuntimeError, span, "std.makeArray size must be non-negative integer")
+            }
+            let sz: u64 = sz_f.to_u64()
+            if sz > vm.limits.max_collection_len {
+                fail vm.make_error(.RuntimeError, span, "std.makeArray size exceeds max_collection_len")
+            }
+            let thunks: Vec<u64> = Vec.with_capacity(sz)
+            for i in 0..sz {
+                let arg_tid: u64 = vm.alloc_thunk(ThunkState.Evaluated(Val.Num(i.to_f64())))
+                let elem_tid: u64 = vm.alloc_thunk(ThunkState.PendingApply1 { func: fid, arg: arg_tid, span })
+                thunks.push(elem_tid)
+            }
+            Val.Arr(vm.alloc_arr(move thunks))
+        },
+        .Range => {
+            let from_f: f64 = expect_num(vm, req_val(mut vm, sv, 0, "from", span)?, span, "std.range")?
+            let to_f: f64 = expect_num(vm, req_val(mut vm, sv, 1, "to", span)?, span, "std.range")?
+            let from_i: i64 = from_f.trunc().to_i64()
+            let to_i: i64 = to_f.trunc().to_i64()
+            if to_i < from_i {
+                return Val.Arr(vm.alloc_arr([]))
+            }
+            let count: u64 = (to_i - from_i + 1i64).to_u64()
+            if count > vm.limits.max_collection_len {
+                fail vm.make_error(.RuntimeError, span, "std.range exceeds max_collection_len")
+            }
+            let out: Vec<Val> = Vec.with_capacity(count)
+            let cur: i64 = from_i
+            while cur <= to_i {
+                out.push(Val.Num(cur.to_f64()))
+                cur += 1i64
+            }
+            Val.Arr(vm.alloc_arr_vals(move out))
+        },
+        .Slice => {
+            let target: Val = req_val(mut vm, sv, 0, "indexable", span)?
+            let idx: Option<Val> = opt_val(mut vm, sv, 1)?
+            let end: Option<Val> = opt_val(mut vm, sv, 2)?
+            let step: Option<Val> = opt_val(mut vm, sv, 3)?
+            eval_slice(mut vm, target, idx, end, step, span)?
+        },
+        .Map => {
+            let fid: u64 = expect_func(vm, req_val(mut vm, sv, 0, "func", span)?, span, "std.map")?
+            let target: Val = req_val(mut vm, sv, 1, "arr", span)?
+            match target {
+                .Arr(aid) => {
+                    let src: Vec<u64> = vm.arrays[aid].clone()
+                    let out: Vec<u64> = Vec.with_capacity(src.len())
+                    for etid in src {
+                        let mtid: u64 = vm.alloc_thunk(ThunkState.PendingApply1 { func: fid, arg: etid, span })
+                        out.push(mtid)
+                    }
+                    Val.Arr(vm.alloc_arr(move out))
+                },
+                .Str(s) => {
+                    let out: Vec<u64> = []
+                    for ch: u32 in s.chars() {
+                        let ctid: u64 = vm.alloc_thunk(ThunkState.Evaluated(Val.Str(std.text.from_scalar(ch))))
+                        let mtid: u64 = vm.alloc_thunk(ThunkState.PendingApply1 { func: fid, arg: ctid, span })
+                        out.push(mtid)
+                    }
+                    Val.Arr(vm.alloc_arr(move out))
+                },
+                other => fail vm.make_error(.TypeError, span, "std.map expects array or string, got ${other.type_name()}"),
+            }
+        },
+        .MapWithIndex => {
+            let fid: u64 = expect_func(vm, req_val(mut vm, sv, 0, "func", span)?, span, "std.mapWithIndex")?
+            let target: Val = req_val(mut vm, sv, 1, "arr", span)?
+            match target {
+                .Arr(aid) => {
+                    let src: Vec<u64> = vm.arrays[aid].clone()
+                    let out: Vec<u64> = Vec.with_capacity(src.len())
+                    for i in 0..src.len() {
+                        let itid: u64 = vm.alloc_thunk(ThunkState.Evaluated(Val.Num(i.to_f64())))
+                        let mtid: u64 = vm.alloc_thunk(ThunkState.PendingApply2 { func: fid, arg0: itid, arg1: src[i], span })
+                        out.push(mtid)
+                    }
+                    Val.Arr(vm.alloc_arr(move out))
+                },
+                .Str(s) => {
+                    let out: Vec<u64> = []
+                    let i: u64 = 0
+                    for ch: u32 in s.chars() {
+                        let itid: u64 = vm.alloc_thunk(ThunkState.Evaluated(Val.Num(i.to_f64())))
+                        let ctid: u64 = vm.alloc_thunk(ThunkState.Evaluated(Val.Str(std.text.from_scalar(ch))))
+                        let mtid: u64 = vm.alloc_thunk(ThunkState.PendingApply2 { func: fid, arg0: itid, arg1: ctid, span })
+                        out.push(mtid)
+                        i += 1
+                    }
+                    Val.Arr(vm.alloc_arr(move out))
+                },
+                other => fail vm.make_error(.TypeError, span, "std.mapWithIndex expects array or string, got ${other.type_name()}"),
+            }
+        },
+        .Filter => {
+            let fid: u64 = expect_func(vm, req_val(mut vm, sv, 0, "func", span)?, span, "std.filter")?
+            let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 1, "arr", span)?, span, "std.filter")?
+            let src: Vec<u64> = vm.arrays[aid].clone()
+            let out: Vec<u64> = []
+            for etid in src {
+                let keep_v: Val = call_func_thunks(mut vm, fid, [etid], [], false, span)?
+                let keep: bool = expect_bool(vm, keep_v, span, "std.filter predicate")?
+                if keep {
+                    out.push(etid)
+                }
+            }
+            Val.Arr(vm.alloc_arr(move out))
+        },
+        .FilterMap => {
+            let ffid: u64 = expect_func(vm, req_val(mut vm, sv, 0, "filter_func", span)?, span, "std.filterMap")?
+            let mfid: u64 = expect_func(vm, req_val(mut vm, sv, 1, "map_func", span)?, span, "std.filterMap")?
+            let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 2, "arr", span)?, span, "std.filterMap")?
+            let src: Vec<u64> = vm.arrays[aid].clone()
+            let out: Vec<u64> = []
+            for etid in src {
+                let keep_v: Val = call_func_thunks(mut vm, ffid, [etid], [], false, span)?
+                let keep: bool = expect_bool(vm, keep_v, span, "std.filterMap predicate")?
+                if keep {
+                    let mtid: u64 = vm.alloc_thunk(ThunkState.PendingApply1 { func: mfid, arg: etid, span })
+                    out.push(mtid)
+                }
+            }
+            Val.Arr(vm.alloc_arr(move out))
+        },
+        .FlatMap => {
+            let fid: u64 = expect_func(vm, req_val(mut vm, sv, 0, "func", span)?, span, "std.flatMap")?
+            let target: Val = req_val(mut vm, sv, 1, "arr", span)?
+            match target {
+                .Str(s) => {
+                    let out: str = ""
+                    for ch: u32 in s.chars() {
+                        let res: Val = call_func_vals(mut vm, fid, [Val.Str(std.text.from_scalar(ch))], span)?
+                        match res {
+                            .Str(piece) => out.push(piece),
+                            .Null => {},
+                            _ => fail vm.make_error(.TypeError, span, "std.flatMap on string requires function returning string or null"),
+                        }
+                    }
+                    Val.Str(move out)
+                },
+                .Arr(aid) => {
+                    let src: Vec<u64> = vm.arrays[aid].clone()
+                    let out: Vec<u64> = []
+                    for etid in src {
+                        let res: Val = call_func_thunks(mut vm, fid, [etid], [], false, span)?
+                        match res {
+                            .Arr(sub_aid) => {
+                                let sub: Vec<u64> = vm.arrays[sub_aid].clone()
+                                for st in sub { out.push(st) }
+                            },
+                            .Null => {},
+                            _ => fail vm.make_error(.TypeError, span, "std.flatMap on array requires function returning array or null"),
+                        }
+                    }
+                    Val.Arr(vm.alloc_arr(move out))
+                },
+                other => fail vm.make_error(.TypeError, span, "std.flatMap expects array or string, got ${other.type_name()}"),
+            }
+        },
+        .Foldl => {
+            let fid: u64 = expect_func(vm, req_val(mut vm, sv, 0, "func", span)?, span, "std.foldl")?
+            let target: Val = req_val(mut vm, sv, 1, "arr", span)?
+            let acc: Val = req_val(mut vm, sv, 2, "init", span)?
+            match target {
+                .Arr(aid) => {
+                    let src: Vec<u64> = vm.arrays[aid].clone()
+                    for etid in src {
+                        let acc_tid: u64 = vm.alloc_thunk(ThunkState.Evaluated(move acc))
+                        acc = call_func_thunks(mut vm, fid, [acc_tid, etid], [], false, span)?
+                    }
+                    acc
+                },
+                .Str(s) => {
+                    for ch: u32 in s.chars() {
+                        let acc_tid: u64 = vm.alloc_thunk(ThunkState.Evaluated(move acc))
+                        let ctid: u64 = vm.alloc_thunk(ThunkState.Evaluated(Val.Str(std.text.from_scalar(ch))))
+                        acc = call_func_thunks(mut vm, fid, [acc_tid, ctid], [], false, span)?
+                    }
+                    acc
+                },
+                other => fail vm.make_error(.TypeError, span, "std.foldl expects array or string, got ${other.type_name()}"),
+            }
+        },
+        .Foldr => {
+            let fid: u64 = expect_func(vm, req_val(mut vm, sv, 0, "func", span)?, span, "std.foldr")?
+            let target: Val = req_val(mut vm, sv, 1, "arr", span)?
+            let acc: Val = req_val(mut vm, sv, 2, "init", span)?
+            match target {
+                .Arr(aid) => {
+                    let src: Vec<u64> = vm.arrays[aid].clone()
+                    let i: u64 = src.len()
+                    while i > 0 {
+                        i -= 1
+                        let acc_tid: u64 = vm.alloc_thunk(ThunkState.Evaluated(move acc))
+                        acc = call_func_thunks(mut vm, fid, [src[i], acc_tid], [], false, span)?
+                    }
+                    acc
+                },
+                .Str(s) => {
+                    let chars: Vec<u32> = []
+                    for ch: u32 in s.chars() { chars.push(ch) }
+                    let i: u64 = chars.len()
+                    while i > 0 {
+                        i -= 1
+                        let ctid: u64 = vm.alloc_thunk(ThunkState.Evaluated(Val.Str(std.text.from_scalar(chars[i]))))
+                        let acc_tid: u64 = vm.alloc_thunk(ThunkState.Evaluated(move acc))
+                        acc = call_func_thunks(mut vm, fid, [ctid, acc_tid], [], false, span)?
+                    }
+                    acc
+                },
+                other => fail vm.make_error(.TypeError, span, "std.foldr expects array or string, got ${other.type_name()}"),
+            }
+        },
+        .FlattenArrays => {
+            let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arrs", span)?, span, "std.flattenArrays")?
+            let outer: Vec<u64> = vm.arrays[aid].clone()
+            let out: Vec<u64> = []
+            for tid in outer {
+                let sub_aid: u64 = expect_arr(vm, force_thunk(mut vm, tid)?, span, "std.flattenArrays element")?
+                let sub: Vec<u64> = vm.arrays[sub_aid].clone()
+                for st in sub { out.push(st) }
+            }
+            Val.Arr(vm.alloc_arr(move out))
+        },
+        .FlattenDeepArray => {
+            let v: Val = req_val(mut vm, sv, 0, "value", span)?
+            let out: Vec<Val> = []
+            flatten_deep_buf(mut vm, v, mut out, span)?
+            Val.Arr(vm.alloc_arr_vals(move out))
+        },
+        .Reverse => {
+            let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.reverse")?
+            let src: Vec<u64> = vm.arrays[aid].clone()
+            let out: Vec<u64> = Vec.with_capacity(src.len())
+            let i: u64 = src.len()
+            while i > 0 {
+                i -= 1
+                out.push(src[i])
+            }
+            Val.Arr(vm.alloc_arr(move out))
+        },
+        .Sort => {
+            let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.sort")?
+            let keyf: Option<u64> = opt_keyf(mut vm, sv, 1, span)?
+            let src: Vec<u64> = vm.arrays[aid].clone()
+            if src.len() <= 1 {
+                return Val.Arr(aid)
+            }
+            let keyed: Vec<(u64, Val)> = Vec.with_capacity(src.len())
+            for tid in src {
+                let kv: Val = eval_keyf(mut vm, keyf, tid, span)?
+                keyed.push((tid, move kv))
+            }
+            let sorted: Vec<(u64, Val)> = merge_sort_keyed(mut vm, move keyed, span)?
+            let out: Vec<u64> = Vec.with_capacity(sorted.len())
+            for p in move sorted { out.push(p.0) }
+            Val.Arr(vm.alloc_arr(move out))
+        },
+        .Uniq => {
+            let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.uniq")?
+            let keyf: Option<u64> = opt_keyf(mut vm, sv, 1, span)?
+            let src: Vec<u64> = vm.arrays[aid].clone()
+            if src.len() <= 1 {
+                return Val.Arr(aid)
+            }
+            let out: Vec<u64> = [src[0]]
+            let last_key: Val = eval_keyf(mut vm, keyf, src[0], span)?
+            for i in 1..src.len() {
+                let cur_key: Val = eval_keyf(mut vm, keyf, src[i], span)?
+                if !val_equals(mut vm, last_key, cur_key, span)? {
+                    out.push(src[i])
+                }
+                last_key = move cur_key
+            }
+            Val.Arr(vm.alloc_arr(move out))
+        },
+        .Set => {
+            let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.set")?
+            let keyf: Option<u64> = opt_keyf(mut vm, sv, 1, span)?
+            let src: Vec<u64> = vm.arrays[aid].clone()
+            if src.len() <= 1 {
+                return Val.Arr(aid)
+            }
+            let keyed: Vec<(u64, Val)> = Vec.with_capacity(src.len())
+            for tid in src {
+                let kv: Val = eval_keyf(mut vm, keyf, tid, span)?
+                keyed.push((tid, move kv))
+            }
+            let sorted: Vec<(u64, Val)> = merge_sort_keyed(mut vm, move keyed, span)?
+            let out: Vec<u64> = [sorted[0].0]
+            let last_k: Val = sorted[0].1.clone()
+            for i in 1..sorted.len() {
+                if !val_equals(mut vm, last_k, sorted[i].1.clone(), span)? {
+                    out.push(sorted[i].0)
+                    last_k = sorted[i].1.clone()
+                }
+            }
+            Val.Arr(vm.alloc_arr(move out))
+        },
+        .SetMember => {
+            let xtid: u64 = req_thunk(vm, sv, 0, "x", span)?
+            let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 1, "arr", span)?, span, "std.setMember")?
+            let keyf: Option<u64> = opt_keyf(mut vm, sv, 2, span)?
+            let src: Vec<u64> = vm.arrays[aid].clone()
+            let xk: Val = eval_keyf(mut vm, keyf, xtid, span)?
+            let lo: u64 = 0
+            let hi: u64 = src.len()
+            while lo < hi {
+                let mid: u64 = lo + (hi - lo) / 2
+                let mk: Val = eval_keyf(mut vm, keyf, src[mid], span)?
+                let ord: Ordering = val_compare(mut vm, mk, xk, span)?
+                match ord {
+                    .Less => lo = mid + 1,
+                    .Equal => return Val.Bool(true),
+                    .Greater => hi = mid,
+                }
+            }
+            Val.Bool(false)
+        },
+        .SetUnion => {
+            let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "a", span)?, span, "std.setUnion")?
+            let b_aid: u64 = expect_arr(vm, req_val(mut vm, sv, 1, "b", span)?, span, "std.setUnion")?
+            let keyf: Option<u64> = opt_keyf(mut vm, sv, 2, span)?
+            let sa: Vec<u64> = vm.arrays[aid].clone()
+            let sb: Vec<u64> = vm.arrays[b_aid].clone()
+            let ia: u64 = 0
+            let ib: u64 = 0
+            let out: Vec<u64> = []
+            while ia < sa.len() && ib < sb.len() {
+                let ka: Val = eval_keyf(mut vm, keyf, sa[ia], span)?
+                let kb: Val = eval_keyf(mut vm, keyf, sb[ib], span)?
+                match val_compare(mut vm, ka, kb, span)? {
+                    .Less => {
+                        out.push(sa[ia])
+                        ia += 1
+                    },
+                    .Greater => {
+                        out.push(sb[ib])
+                        ib += 1
+                    },
+                    .Equal => {
+                        out.push(sa[ia])
+                        ia += 1
+                        ib += 1
+                    },
+                }
+            }
+            while ia < sa.len() { out.push(sa[ia]); ia += 1 }
+            while ib < sb.len() { out.push(sb[ib]); ib += 1 }
+            Val.Arr(vm.alloc_arr(move out))
+        },
+        .SetInter => {
+            let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "a", span)?, span, "std.setInter")?
+            let b_aid: u64 = expect_arr(vm, req_val(mut vm, sv, 1, "b", span)?, span, "std.setInter")?
+            let keyf: Option<u64> = opt_keyf(mut vm, sv, 2, span)?
+            let sa: Vec<u64> = vm.arrays[aid].clone()
+            let sb: Vec<u64> = vm.arrays[b_aid].clone()
+            let ia: u64 = 0
+            let ib: u64 = 0
+            let out: Vec<u64> = []
+            while ia < sa.len() && ib < sb.len() {
+                let ka: Val = eval_keyf(mut vm, keyf, sa[ia], span)?
+                let kb: Val = eval_keyf(mut vm, keyf, sb[ib], span)?
+                match val_compare(mut vm, ka, kb, span)? {
+                    .Less => ia += 1,
+                    .Greater => ib += 1,
+                    .Equal => {
+                        out.push(sa[ia])
+                        ia += 1
+                        ib += 1
+                    },
+                }
+            }
+            Val.Arr(vm.alloc_arr(move out))
+        },
+        .SetDiff => {
+            let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "a", span)?, span, "std.setDiff")?
+            let b_aid: u64 = expect_arr(vm, req_val(mut vm, sv, 1, "b", span)?, span, "std.setDiff")?
+            let keyf: Option<u64> = opt_keyf(mut vm, sv, 2, span)?
+            let sa: Vec<u64> = vm.arrays[aid].clone()
+            let sb: Vec<u64> = vm.arrays[b_aid].clone()
+            let ia: u64 = 0
+            let ib: u64 = 0
+            let out: Vec<u64> = []
+            while ia < sa.len() && ib < sb.len() {
+                let ka: Val = eval_keyf(mut vm, keyf, sa[ia], span)?
+                let kb: Val = eval_keyf(mut vm, keyf, sb[ib], span)?
+                match val_compare(mut vm, ka, kb, span)? {
+                    .Less => {
+                        out.push(sa[ia])
+                        ia += 1
+                    },
+                    .Greater => ib += 1,
+                    .Equal => {
+                        ia += 1
+                        ib += 1
+                    },
+                }
+            }
+            while ia < sa.len() { out.push(sa[ia]); ia += 1 }
+            Val.Arr(vm.alloc_arr(move out))
+        },
+        .Member | .Contains => {
+            let target: Val = req_val(mut vm, sv, 0, "arr", span)?
+            let elem: Val = req_val(mut vm, sv, 1, "x", span)?
+            match target {
+                .Str(s) => {
+                    let needle: str = expect_str(vm, elem, span, "std.member")?
+                    Val.Bool(!needle.is_empty() && s.contains(needle))
+                },
+                .Arr(aid) => {
+                    let src: Vec<u64> = vm.arrays[aid].clone()
+                    for tid in src {
+                        let iv: Val = force_thunk(mut vm, tid)?
+                        if val_equals(mut vm, iv, elem, span)? {
+                            return Val.Bool(true)
+                        }
+                    }
+                    Val.Bool(false)
+                },
+                other => fail vm.make_error(.TypeError, span, "std.member expects array or string, got ${other.type_name()}"),
+            }
+        },
+        .Count => {
+            let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.count")?
+            let x: Val = req_val(mut vm, sv, 1, "x", span)?
+            let src: Vec<u64> = vm.arrays[aid].clone()
+            let cnt: u64 = 0
+            for tid in src {
+                let iv: Val = force_thunk(mut vm, tid)?
+                if val_equals(mut vm, iv, x, span)? {
+                    cnt += 1
+                }
+            }
+            Val.Num(cnt.to_f64())
+        },
+        .Find => {
+            let val: Val = req_val(mut vm, sv, 0, "value", span)?
+            let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 1, "arr", span)?, span, "std.find")?
+            let src: Vec<u64> = vm.arrays[aid].clone()
+            let out: Vec<Val> = []
+            for i in 0..src.len() {
+                let iv: Val = force_thunk(mut vm, src[i])?
+                if val_equals(mut vm, iv, val, span)? {
+                    out.push(Val.Num(i.to_f64()))
+                }
+            }
+            Val.Arr(vm.alloc_arr_vals(move out))
+        },
+        .Remove => {
+            let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.remove")?
+            let elem: Val = req_val(mut vm, sv, 1, "elem", span)?
+            let src: Vec<u64> = vm.arrays[aid].clone()
+            let found_idx: Option<u64> = .None
+            for i in 0..src.len() {
+                let iv: Val = force_thunk(mut vm, src[i])?
+                if val_equals(mut vm, iv, elem, span)? {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            match found_idx {
+                .None => Val.Arr(aid),
+                .Some(ri) => {
+                    let out: Vec<u64> = Vec.with_capacity(src.len() - 1)
+                    for i in 0..src.len() {
+                        if i != ri { out.push(src[i]) }
+                    }
+                    Val.Arr(vm.alloc_arr(move out))
+                },
+            }
+        },
+        .RemoveAt => {
+            let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.removeAt")?
+            let at_f: f64 = expect_num(vm, req_val(mut vm, sv, 1, "at", span)?, span, "std.removeAt")?
+            let src: Vec<u64> = vm.arrays[aid].clone()
+            let len_i: i64 = src.len().to_i64()
+            let at_i: i64 = at_f.trunc().to_i64()
+            let adj: i64 = if at_i < 0i64 { len_i + at_i } else { at_i }
+            let out: Vec<u64> = []
+            for i in 0..src.len() {
+                if i.to_i64() != adj {
+                    out.push(src[i])
+                }
+            }
+            Val.Arr(vm.alloc_arr(move out))
+        },
+        .All => {
+            let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.all")?
+            let src: Vec<u64> = vm.arrays[aid].clone()
+            for tid in src {
+                let b: bool = expect_bool(vm, force_thunk(mut vm, tid)?, span, "std.all")?
+                if !b { return Val.Bool(false) }
+            }
+            Val.Bool(true)
+        },
+        .Any => {
+            let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.any")?
+            let src: Vec<u64> = vm.arrays[aid].clone()
+            for tid in src {
+                let b: bool = expect_bool(vm, force_thunk(mut vm, tid)?, span, "std.any")?
+                if b { return Val.Bool(true) }
+            }
+            Val.Bool(false)
+        },
+        .MinArray => {
+            let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.minArray")?
+            let keyf: Option<u64> = opt_keyf(mut vm, sv, 1, span)?
+            let src: Vec<u64> = vm.arrays[aid].clone()
+            if src.is_empty() {
+                match sv[2] {
+                    .Some(etid) => return force_thunk(mut vm, etid)?,
+                    .None => fail vm.make_error(.RuntimeError, span, "std.minArray expected non-empty array"),
+                }
+            }
+            let best_tid: u64 = src[0]
+            let best_k: Val = eval_keyf(mut vm, keyf, src[0], span)?
+            for i in 1..src.len() {
+                let ck: Val = eval_keyf(mut vm, keyf, src[i], span)?
+                if val_compare(mut vm, ck, best_k, span)? is .Less {
+                    best_tid = src[i]
+                    best_k = move ck
+                }
+            }
+            force_thunk(mut vm, best_tid)?
+        },
+        .MaxArray => {
+            let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.maxArray")?
+            let keyf: Option<u64> = opt_keyf(mut vm, sv, 1, span)?
+            let src: Vec<u64> = vm.arrays[aid].clone()
+            if src.is_empty() {
+                match sv[2] {
+                    .Some(etid) => return force_thunk(mut vm, etid)?,
+                    .None => fail vm.make_error(.RuntimeError, span, "std.maxArray expected non-empty array"),
+                }
+            }
+            let best_tid: u64 = src[0]
+            let best_k: Val = eval_keyf(mut vm, keyf, src[0], span)?
+            for i in 1..src.len() {
+                let ck: Val = eval_keyf(mut vm, keyf, src[i], span)?
+                if val_compare(mut vm, ck, best_k, span)? is .Greater {
+                    best_tid = src[i]
+                    best_k = move ck
+                }
+            }
+            force_thunk(mut vm, best_tid)?
+        },
+        .Repeat => {
+            let what: Val = req_val(mut vm, sv, 0, "what", span)?
+            let cnt_f: f64 = expect_num(vm, req_val(mut vm, sv, 1, "count", span)?, span, "std.repeat")?
+            if cnt_f < 0.0 || cnt_f.trunc() != cnt_f {
+                fail vm.make_error(.RuntimeError, span, "std.repeat count must be non-negative integer")
+            }
+            let cnt: u64 = cnt_f.to_u64()
+            match what {
+                .Str(s) => {
+                    if cnt > 0 && s.len() > vm.limits.max_string_bytes / cnt {
+                        fail vm.make_error(.RuntimeError, span, "std.repeat exceeds max_string_bytes")
+                    }
+                    Val.Str(std.text.repeat(s, cnt))
+                },
+                .Arr(aid) => {
+                    let src: Vec<u64> = vm.arrays[aid].clone()
+                    if cnt > 0 && src.len() > vm.limits.max_collection_len / cnt {
+                        fail vm.make_error(.RuntimeError, span, "std.repeat exceeds max_collection_len")
+                    }
+                    let out: Vec<u64> = Vec.with_capacity(src.len() * cnt)
+                    for _ in 0..cnt {
+                        for t in src { out.push(t) }
+                    }
+                    Val.Arr(vm.alloc_arr(move out))
+                },
+                other => fail vm.make_error(.TypeError, span, "std.repeat expects string or array, got ${other.type_name()}"),
+            }
+        },
+
+        // --- Objects ---
+        .ObjectFields => {
+            let oid: u64 = expect_obj(vm, req_val(mut vm, sv, 0, "o", span)?, span, "std.objectFields")?
+            let names: Vec<str> = obj_field_names(vm, oid, false)
+            let out: Vec<Val> = Vec.with_capacity(names.len())
+            for k in move names { out.push(Val.Str(move k)) }
+            Val.Arr(vm.alloc_arr_vals(move out))
+        },
+        .ObjectFieldsAll => {
+            let oid: u64 = expect_obj(vm, req_val(mut vm, sv, 0, "o", span)?, span, "std.objectFieldsAll")?
+            let names: Vec<str> = obj_field_names(vm, oid, true)
+            let out: Vec<Val> = Vec.with_capacity(names.len())
+            for k in move names { out.push(Val.Str(move k)) }
+            Val.Arr(vm.alloc_arr_vals(move out))
+        },
+        .ObjectFieldsEx => {
+            let oid: u64 = expect_obj(vm, req_val(mut vm, sv, 0, "obj", span)?, span, "std.objectFieldsEx")?
+            let inc_hidden: bool = expect_bool(vm, req_val(mut vm, sv, 1, "hidden", span)?, span, "std.objectFieldsEx")?
+            let names: Vec<str> = obj_field_names(vm, oid, inc_hidden)
+            let out: Vec<Val> = Vec.with_capacity(names.len())
+            for k in move names { out.push(Val.Str(move k)) }
+            Val.Arr(vm.alloc_arr_vals(move out))
+        },
+        .ObjectHas => {
+            let oid: u64 = expect_obj(vm, req_val(mut vm, sv, 0, "o", span)?, span, "std.objectHas")?
+            let f: str = expect_str(vm, req_val(mut vm, sv, 1, "f", span)?, span, "std.objectHas")?
+            Val.Bool(obj_has_field(vm, oid, f, false))
+        },
+        .ObjectHasAll => {
+            let oid: u64 = expect_obj(vm, req_val(mut vm, sv, 0, "o", span)?, span, "std.objectHasAll")?
+            let f: str = expect_str(vm, req_val(mut vm, sv, 1, "f", span)?, span, "std.objectHasAll")?
+            Val.Bool(obj_has_field(vm, oid, f, true))
+        },
+        .ObjectHasEx => {
+            let oid: u64 = expect_obj(vm, req_val(mut vm, sv, 0, "obj", span)?, span, "std.objectHasEx")?
+            let fname: str = expect_str(vm, req_val(mut vm, sv, 1, "fname", span)?, span, "std.objectHasEx")?
+            let hidden: bool = expect_bool(vm, req_val(mut vm, sv, 2, "hidden", span)?, span, "std.objectHasEx")?
+            Val.Bool(obj_has_field(vm, oid, fname, hidden))
+        },
+        .ObjectValues => {
+            let oid: u64 = expect_obj(vm, req_val(mut vm, sv, 0, "o", span)?, span, "std.objectValues")?
+            let names: Vec<str> = obj_field_names(vm, oid, false)
+            let out: Vec<Val> = Vec.with_capacity(names.len())
+            for k in names {
+                out.push(obj_get_field(mut vm, oid, k, span)?)
+            }
+            Val.Arr(vm.alloc_arr_vals(move out))
+        },
+        .ObjectValuesAll => {
+            let oid: u64 = expect_obj(vm, req_val(mut vm, sv, 0, "o", span)?, span, "std.objectValuesAll")?
+            let names: Vec<str> = obj_field_names(vm, oid, true)
+            let out: Vec<Val> = Vec.with_capacity(names.len())
+            for k in names {
+                out.push(obj_get_field(mut vm, oid, k, span)?)
+            }
+            Val.Arr(vm.alloc_arr_vals(move out))
+        },
+        .ObjectKeysValues => {
+            let oid: u64 = expect_obj(vm, req_val(mut vm, sv, 0, "o", span)?, span, "std.objectKeysValues")?
+            let names: Vec<str> = obj_field_names(vm, oid, false)
+            let out: Vec<Val> = Vec.with_capacity(names.len())
+            for k in move names {
+                let fv: Val = obj_get_field(mut vm, oid, k, span)?
+                let kv_fields: std.SecureMap<str, FieldDef> = new_smap(vm.sip_key)
+                kv_fields.insert("key", FieldDef { source: .Const(Val.Str(move k)), plus: false, vis: .Default, span })
+                kv_fields.insert("value", FieldDef { source: .Const(move fv), plus: false, vis: .Default, span })
+                let lid: u64 = vm.alloc_layer(LayerData.Fields {
+                    env: 0,
+                    outer_root: .None,
+                    locals: [],
+                    asserts: [],
+                    field_order: ["key", "value"],
+                    fields: move kv_fields,
+                })
+                out.push(Val.Obj(vm.alloc_obj([lid], .None)))
+            }
+            Val.Arr(vm.alloc_arr_vals(move out))
+        },
+        .ObjectKeysValuesAll => {
+            let oid: u64 = expect_obj(vm, req_val(mut vm, sv, 0, "o", span)?, span, "std.objectKeysValuesAll")?
+            let names: Vec<str> = obj_field_names(vm, oid, true)
+            let out: Vec<Val> = Vec.with_capacity(names.len())
+            for k in move names {
+                let fv: Val = obj_get_field(mut vm, oid, k, span)?
+                let kv_fields: std.SecureMap<str, FieldDef> = new_smap(vm.sip_key)
+                kv_fields.insert("key", FieldDef { source: .Const(Val.Str(move k)), plus: false, vis: .Default, span })
+                kv_fields.insert("value", FieldDef { source: .Const(move fv), plus: false, vis: .Default, span })
+                let lid: u64 = vm.alloc_layer(LayerData.Fields {
+                    env: 0,
+                    outer_root: .None,
+                    locals: [],
+                    asserts: [],
+                    field_order: ["key", "value"],
+                    fields: move kv_fields,
+                })
+                out.push(Val.Obj(vm.alloc_obj([lid], .None)))
+            }
+            Val.Arr(vm.alloc_arr_vals(move out))
+        },
+        .ObjectRemoveKey => {
+            let oid: u64 = expect_obj(vm, req_val(mut vm, sv, 0, "obj", span)?, span, "std.objectRemoveKey")?
+            let key: str = expect_str(vm, req_val(mut vm, sv, 1, "key", span)?, span, "std.objectRemoveKey")?
+            let layers: Vec<u64> = vm.objects[oid].layers.clone()
+            let scope_len: u64 = layers.len()
+            if scope_len == 0 {
+                return Val.Obj(oid)
+            }
+            let omit_lid: u64 = vm.alloc_layer(LayerData.OmitKey { key: move key, scope_len })
+            layers.push(omit_lid)
+            Val.Obj(vm.alloc_obj(move layers, .None))
+        },
+        .MapWithKey => {
+            let fid: u64 = expect_func(vm, req_val(mut vm, sv, 0, "func", span)?, span, "std.mapWithKey")?
+            let oid: u64 = expect_obj(vm, req_val(mut vm, sv, 1, "obj", span)?, span, "std.mapWithKey")?
+            run_obj_assertions(mut vm, oid)?
+            let keys: Vec<str> = obj_field_names(vm, oid, false)
+            let order: Vec<str> = Vec.with_capacity(keys.len())
+            let fields: std.SecureMap<str, FieldDef> = new_smap(vm.sip_key)
+            for k in move keys {
+                let fv: Val = obj_get_field(mut vm, oid, k, span)?
+                let ktid: u64 = vm.alloc_thunk(ThunkState.Evaluated(Val.Str(k.clone())))
+                let vtid: u64 = vm.alloc_thunk(ThunkState.Evaluated(move fv))
+                let res_tid: u64 = vm.alloc_thunk(ThunkState.PendingApply2 { func: fid, arg0: ktid, arg1: vtid, span })
+                order.push(k.clone())
+                fields.insert(
+                    move k,
+                    FieldDef {
+                        source: .Thunk(res_tid),
+                        plus: false,
+                        vis: .Default,
+                        span,
+                    },
+                )
+            }
+            let lid: u64 = vm.alloc_layer(LayerData.Fields {
+                env: 0,
+                outer_root: .None,
+                locals: [],
+                asserts: [],
+                field_order: move order,
+                fields: move fields,
+            })
+            Val.Obj(vm.alloc_obj([lid], .None))
+        },
+        .Get => {
+            let oid: u64 = expect_obj(vm, req_val(mut vm, sv, 0, "o", span)?, span, "std.get")?
+            let f: str = expect_str(vm, req_val(mut vm, sv, 1, "f", span)?, span, "std.get")?
+            let inc_hidden: bool = match opt_val(mut vm, sv, 3)? {
+                .Some(hv) => expect_bool(vm, hv, span, "std.get inc_hidden")?,
+                .None => true,
+            }
+            if obj_has_field(vm, oid, f, inc_hidden) {
+                return obj_get_field(mut vm, oid, f, span)?
+            }
+            match sv[2] {
+                .Some(dtid) => force_thunk(mut vm, dtid)?,
+                .None => Val.Null,
+            }
+        },
+        .Prune => {
+            let a: Val = req_val(mut vm, sv, 0, "a", span)?
+            eval_prune(mut vm, a, span)?
+        },
+        .MergePatch => {
+            let target: Val = req_val(mut vm, sv, 0, "target", span)?
+            let patch: Val = req_val(mut vm, sv, 1, "patch", span)?
+            eval_merge_patch(mut vm, target, patch, span)?
+        },
+    }
+}

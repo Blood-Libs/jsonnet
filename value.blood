@@ -1,0 +1,359 @@
+/// Runtime values (`Val` arena handles) and materialized public JSON trees (`Value`).
+namespace jsonnet
+
+/// Internal lazy VM value handle.
+/// Arrays, objects, and functions are 64-bit arena indices inside `Vm`, making
+/// `Val` cheap to pass/clone while preserving shared memoization of thunks and fields.
+pub enum Val {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(str),
+    Arr(u64),
+    Obj(u64),
+    Func(u64),
+}
+
+/// Jsonnet `std.type(x)` type name for an internal `Val`.
+pub fn Val.type_name(v: Val) -> str {
+    match v {
+        .Null => "null",
+        .Bool(_) => "boolean",
+        .Num(_) => "number",
+        .Str(_) => "string",
+        .Arr(_) => "array",
+        .Obj(_) => "object",
+        .Func(_) => "function",
+    }
+}
+
+/// Materialized JSON value returned by `Vm.eval` and top-level `eval`.
+/// Objects have visible fields sorted lexicographically by key (matching Jsonnet's
+/// canonical JSON manifestation).
+pub enum Value {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(str),
+    Arr(Vec<Value>),
+    Obj(Vec<(str, Value)>),
+}
+
+pub fn Value.null() -> Value { Value.Null }
+pub fn Value.bool(b: bool) -> Value { Value.Bool(b) }
+pub fn Value.num(n: f64) -> Value { Value.Num(n) }
+pub fn Value.str_val(s: str) -> Value { Value.Str(s.clone()) }
+pub fn Value.arr(move xs: Vec<Value>) -> Value { Value.Arr(move xs) }
+pub fn Value.obj(move fields: Vec<(str, Value)>) -> Value { Value.Obj(move fields) }
+
+pub fn Value.is_null(v: Value) -> bool { v is .Null }
+
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_num(v: Value) -> Option<f64> {
+    match v {
+        .Num(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_str_view(v: Value) -> Option<view str> from { v } {
+    match v {
+        .Str(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+pub fn Value.get_view(v: Value, key: str) -> Option<view Value> from { v } {
+    match v {
+        .Obj(fields) => {
+            for i in 0..fields.len() {
+                if fields[i].0 == key {
+                    return .Some(fields[i].1)
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn Value.at_view(v: Value, idx: u64) -> Option<view Value> from { v } {
+    match v {
+        .Arr(items) => {
+            if idx < items.len() { .Some(items[idx]) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+/// Structural equality for materialized `Value` trees (treating `-0.0 == 0.0`).
+pub fn Value.equals(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Num(x), .Num(y)) => x == y,
+        (.Str(x), .Str(y)) => x == y,
+        (.Arr(xs), .Arr(ys)) => {
+            if xs.len() != ys.len() {
+                return false
+            }
+            for i in 0..xs.len() {
+                if !Value.equals(xs[i], ys[i]) {
+                    return false
+                }
+            }
+            true
+        },
+        (.Obj(xs), .Obj(ys)) => {
+            if xs.len() != ys.len() {
+                return false
+            }
+            for i in 0..xs.len() {
+                let key = xs[i].0
+                let .Some(yv) = Value.get_view(b, key) else {
+                    return false
+                }
+                if !Value.equals(xs[i].1, yv) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Append a finite Jsonnet number formatted canonically (no `.0` on integers, `-0.0` as `0`).
+pub fn push_jsonnet_num(mut out: str, n: f64) {
+    if n == 0.0 {
+        out.push("0")
+        return
+    }
+    std.text.push_f64_shortest_compact(mut out, n)
+}
+
+/// Format a finite Jsonnet number as a string.
+pub fn format_jsonnet_num(n: f64) -> str {
+    let out: str = ""
+    push_jsonnet_num(mut out, n)
+    out
+}
+
+/// Append `s` as an RFC 8259 / Jsonnet JSON double-quoted string literal into `out`.
+pub fn push_escaped_json_str(mut out: str, s: str) {
+    out.push("\"")
+    let bytes: [u8] = s
+    let n: u64 = bytes.len
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == '"' {
+            out.push("\\\"")
+            i += 1
+        } else if b == '\\' {
+            out.push("\\\\")
+            i += 1
+        } else if b == 8u8 {
+            out.push("\\b")
+            i += 1
+        } else if b == 12u8 {
+            out.push("\\f")
+            i += 1
+        } else if b == '\n' {
+            out.push("\\n")
+            i += 1
+        } else if b == '\r' {
+            out.push("\\r")
+            i += 1
+        } else if b == '\t' {
+            out.push("\\t")
+            i += 1
+        } else if b < 0x20u8 {
+            out.push("\\u00")
+            out.push_byte(std.enc.hex_digit_lower((b >> 4u8).to_u64()) & 127u8)
+            out.push_byte(std.enc.hex_digit_lower((b & 0x0Fu8).to_u64()) & 127u8)
+            i += 1
+        } else {
+            // Fast span of UTF-8 bytes needing no escaping (all bytes >= 0x20 and != '"'/'\\')
+            let start: u64 = i
+            i += 1
+            while i < n {
+                let c: u8 = bytes[i]
+                if c == '"' || c == '\\' || c < 0x20u8 {
+                    break
+                }
+                i += 1
+            }
+            out.push(s[start..i])
+        }
+    }
+    out.push("\"")
+}
+
+/// Escape `s` as a JSON string literal (`std.escapeStringJson`).
+pub fn escape_json_str(s: str) -> str {
+    let out: str = ""
+    push_escaped_json_str(mut out, s)
+    out
+}
+
+/// Serialize a materialized `Value` to compact JSON.
+pub fn Value.to_json(v: Value) -> str {
+    let out: str = ""
+    push_value_json_compact(mut out, v)
+    out
+}
+
+priv fn push_value_json_compact(mut out: str, v: Value) {
+    match v {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Num(n) => push_jsonnet_num(mut out, n),
+        .Str(s) => push_escaped_json_str(mut out, s),
+        .Arr(items) => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                push_value_json_compact(mut out, items[i])
+            }
+            out.push("]")
+        },
+        .Obj(fields) => {
+            out.push("{")
+            for i in 0..fields.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                push_escaped_json_str(mut out, fields[i].0)
+                out.push(":")
+                push_value_json_compact(mut out, fields[i].1)
+            }
+            out.push("}")
+        },
+    }
+}
+
+/// Serialize a materialized `Value` to pretty-printed JSON with `indent` spaces per level.
+pub fn Value.to_json_pretty(v: Value, indent: u64) -> str {
+    if indent == 0 {
+        return Value.to_json(v)
+    }
+    let step: str = std.text.repeat(" ", indent)
+    let out: str = ""
+    push_value_json_pretty(mut out, v, step, "")
+    out
+}
+
+priv fn push_value_json_pretty(mut out: str, v: Value, step: str, cur_pad: str) {
+    match v {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Num(n) => push_jsonnet_num(mut out, n),
+        .Str(s) => push_escaped_json_str(mut out, s),
+        .Arr(items) => {
+            if items.is_empty() {
+                out.push("[ ]")
+                return
+            }
+            let next_pad: str = cur_pad.clone()
+            next_pad.push(step)
+            out.push("[\n")
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push(",\n")
+                }
+                out.push(next_pad)
+                push_value_json_pretty(mut out, items[i], step, next_pad)
+            }
+            out.push("\n")
+            out.push(cur_pad)
+            out.push("]")
+        },
+        .Obj(fields) => {
+            if fields.is_empty() {
+                out.push("{ }")
+                return
+            }
+            let next_pad: str = cur_pad.clone()
+            next_pad.push(step)
+            out.push("{\n")
+            for i in 0..fields.len() {
+                if i > 0 {
+                    out.push(",\n")
+                }
+                out.push(next_pad)
+                push_escaped_json_str(mut out, fields[i].0)
+                out.push(": ")
+                push_value_json_pretty(mut out, fields[i].1, step, next_pad)
+            }
+            out.push("\n")
+            out.push(cur_pad)
+            out.push("}")
+        },
+    }
+}
+
+/// Convert a `std.json.Value` into a `jsonnet.Value`.
+pub fn value_from_std_json(jv: std.json.Value) -> Value fails { JsonnetError } {
+    match jv {
+        .Null => Value.Null,
+        .Bool { value } => Value.Bool(value),
+        .Number { value } => {
+            let n: f64 = std.num.parse_f64(value.text) catch {
+                _ => fail simple_error(.InvalidNumber, "invalid JSON number: ${value.text}")
+            }
+            if !n.is_finite() {
+                fail simple_error(.InvalidNumber, "non-finite JSON number: ${value.text}")
+            }
+            Value.Num(n)
+        },
+        .Str { value } => Value.Str(value.clone()),
+        .List { items } => {
+            let out: Vec<Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                let elem: Value = value_from_std_json(items.get(i))?
+                out.push(move elem)
+            }
+            Value.Arr(move out)
+        },
+        .Object { keys, values } => {
+            let n: u64 = keys.len()
+            let pairs: Vec<(str, Value)> = Vec.with_capacity(n)
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                let val: Value = value_from_std_json(values.get(i))?
+                // Last key wins for duplicate JSON keys
+                let replaced: bool = for j in 0..pairs.len() {
+                    if pairs[j].0 == k {
+                        pairs[j].1 = val.clone()
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !replaced {
+                    pairs.push((move k, move val))
+                }
+            }
+            pairs.sort_by { a, b => std.text.cmp(a.0, b.0) }
+            Value.Obj(move pairs)
+        },
+    }
+}
+
+/// Parse an RFC 8259 JSON string into a materialized `Value`.
+pub fn Value.from_json(s: str) -> Value fails { JsonnetError } {
+    let bytes: [u8] = s
+    let jv: std.json.Value = std.json.decode_value_bytes(bytes, 128) catch {
+        b => fail simple_error(.RuntimeError, "invalid JSON at byte ${b.at}: expected ${b.expected}")
+    }
+    value_from_std_json(jv)?
+}

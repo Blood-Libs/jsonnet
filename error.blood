@@ -1,0 +1,191 @@
+/// Error types, source spans, evaluation stack frames, and safety limits for `jsonnet`.
+namespace jsonnet
+
+/// Source location span inside a parsed Jsonnet file.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    /// Index into `AstPool.files` identifying the source file.
+    pub file_id: u64 = 0,
+    /// Zero-based byte offset into the source text.
+    pub offset: u64 = 0,
+    /// Byte length of the syntactic span.
+    pub len: u64 = 0,
+}
+
+/// Sentinel span used for synthesized expressions and builtins.
+pub fn Span.none() -> Span {
+    Span { file_id: 0, offset: 0, len: 0 }
+}
+
+/// One frame in a Jsonnet evaluation stack trace.
+@derive(Eq, Show)
+pub struct StackFrame {
+    /// File name or `<input>`.
+    pub file: str,
+    /// One-based line number (0 when unavailable).
+    pub line: u64,
+    /// One-based column number (0 when unavailable).
+    pub col: u64,
+    /// Description of the active frame (e.g. `field <foo>`, `function <bar>`, `import`).
+    pub context: str,
+}
+
+/// Classification of a `JsonnetError`.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    LexError,
+    ParseError,
+    RuntimeError,
+    AssertFailed,
+    UserError,
+    TypeError,
+    UndefinedVar,
+    NoSuchField,
+    IndexOutOfBounds,
+    ImportNotFound,
+    DepthLimitExceeded,
+    StackOverflow,
+    StepLimitExceeded,
+    InvalidNumber,
+    FormatError,
+    ManifestError,
+}
+
+/// Error produced during lexing, parsing, evaluating, or manifesting Jsonnet.
+@derive(Eq, Show)
+pub struct JsonnetError {
+    pub kind: ErrorKind,
+    pub message: str,
+    pub file: str,
+    pub line: u64,
+    pub col: u64,
+    pub byte_offset: u64,
+    pub stack: Vec<StackFrame>,
+}
+
+/// Execution bounds that protect hosts (including edge and Wasm runtimes) against
+/// adversarial or non-terminating Jsonnet inputs.
+@derive(Copy, Eq, Show)
+pub struct EvalLimits {
+    /// Maximum AST/parser nesting depth (default 128).
+    pub max_parse_depth: u64 = 128,
+    /// Maximum evaluation call/thunk stack depth (default 256).
+    pub max_stack: u64 = 256,
+    /// Maximum evaluation steps (expression/thunk evaluations, default 2,000,000).
+    pub max_steps: u64 = 2_000_000,
+    /// Maximum byte length of strings produced by concatenation or repetition (default 16 MiB).
+    pub max_string_bytes: u64 = 16_777_216,
+    /// Maximum elements in an array or fields in an object (default 262,144).
+    pub max_collection_len: u64 = 262_144,
+}
+
+/// Default conservative execution limits.
+pub fn EvalLimits.default() -> EvalLimits {
+    EvalLimits {}
+}
+
+/// Compute 1-based `(line, col)` for a zero-based byte `offset` in `src`.
+pub fn line_col_at(src: str, offset: u64) -> (u64, u64) {
+    let limit: u64 = if offset < src.len() { offset } else { src.len() }
+    let line: u64 = 1
+    let col: u64 = 1
+    for i in 0..limit {
+        if src.byte(i) == '\n' {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+    }
+    (line, col)
+}
+
+/// Construct a `JsonnetError` at a known file/source byte offset.
+pub fn error_at(kind: ErrorKind, file: str, src: str, offset: u64, message: str) -> JsonnetError {
+    let (line, col) = line_col_at(src, offset)
+    JsonnetError {
+        kind,
+        message: message.clone(),
+        file: file.clone(),
+        line,
+        col,
+        byte_offset: offset,
+        stack: [],
+    }
+}
+
+/// Construct a `JsonnetError` with explicit location and stack trace.
+pub fn error_with_stack(
+    kind: ErrorKind,
+    file: str,
+    line: u64,
+    col: u64,
+    byte_offset: u64,
+    message: str,
+    move stack: Vec<StackFrame>,
+) -> JsonnetError {
+    JsonnetError {
+        kind,
+        message: message.clone(),
+        file: file.clone(),
+        line,
+        col,
+        byte_offset,
+        stack: move stack,
+    }
+}
+
+/// Construct a simple `JsonnetError` without source location (for standalone helpers).
+pub fn simple_error(kind: ErrorKind, message: str) -> JsonnetError {
+    JsonnetError {
+        kind,
+        message: message.clone(),
+        file: "<input>",
+        line: 0,
+        col: 0,
+        byte_offset: 0,
+        stack: [],
+    }
+}
+
+/// Format a `JsonnetError` with its location and full evaluation stack trace.
+pub fn JsonnetError.format(e: JsonnetError) -> str {
+    let out: str = ""
+    let prefix: str = match e.kind {
+        .LexError => "STATIC ERROR",
+        .ParseError => "STATIC ERROR",
+        .AssertFailed => "RUNTIME ERROR",
+        .UserError => "RUNTIME ERROR",
+        _ => "RUNTIME ERROR",
+    }
+    out.push(prefix)
+    out.push(": ")
+    out.push(e.message)
+    if e.line > 0 {
+        out.push("\n\t")
+        out.push(e.file)
+        out.push(":")
+        std.text.push_u64(mut out, e.line)
+        out.push(":")
+        std.text.push_u64(mut out, e.col)
+    }
+    let n: u64 = e.stack.len()
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        let fr = e.stack[i]
+        out.push("\n\t")
+        out.push(fr.file)
+        if fr.line > 0 {
+            out.push(":")
+            std.text.push_u64(mut out, fr.line)
+            out.push(":")
+            std.text.push_u64(mut out, fr.col)
+        }
+        if !fr.context.is_empty() {
+            out.push("\t")
+            out.push(fr.context)
+        }
+    }
+    out
+}

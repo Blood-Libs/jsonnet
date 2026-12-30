@@ -1,0 +1,517 @@
+/// Jsonnet `std.format(str, vals)` and `%` string formatting implementation.
+/// Supports `%%`, `%(key)...`, flags (`#`, `0`, `-`, ` `, `+`), width (`N`, `*`),
+/// precision (`.N`, `.*`), length modifiers (`h`, `l`, `L`), and all standard conversions
+/// (`d`, `i`, `u`, `o`, `x`, `X`, `e`, `E`, `f`, `F`, `g`, `G`, `c`, `s`).
+namespace jsonnet
+
+@derive(Copy)
+priv struct FmtFlags {
+    priv alt: bool,
+    priv zero: bool,
+    priv left: bool,
+    priv blank: bool,
+    priv sign: bool,
+}
+
+@derive(Copy, Eq, Show)
+priv enum FmtWidth {
+    None,
+    Star,
+    Fixed(u64),
+}
+
+priv fn format_uint_radix(val: u64, radix: u64, upper: bool) -> str {
+    if val == 0 {
+        return "0"
+    }
+    let digits: Vec<u8> = []
+    let x: u64 = val
+    while x > 0 {
+        let rem: u64 = x % radix
+        let b: u8 = if upper {
+            std.enc.hex_digit_upper(rem)
+        } else {
+            std.enc.hex_digit_lower(rem)
+        }
+        digits.push(b)
+        x /= radix
+    }
+    let out: str = ""
+    let i: u64 = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(digits[i] & 127u8)
+    }
+    out
+}
+
+priv fn apply_sign_and_pad(
+    neg: bool,
+    prefix: str,
+    body: str,
+    flags: FmtFlags,
+    zero_pad_width: u64,
+    min_digits: u64,
+) -> str {
+    let sign_str: str = if neg {
+        "-"
+    } else if flags.sign {
+        "+"
+    } else if flags.blank {
+        " "
+    } else {
+        ""
+    }
+    // Precision zero-padding on integer digits
+    let digits: str = ""
+    if body.len() < min_digits {
+        digits.push(std.text.repeat("0", min_digits - body.len()))
+    }
+    digits.push(body)
+
+    let total: u64 = sign_str.len() + prefix.len() + digits.len()
+    let out: str = ""
+    out.push(sign_str)
+    out.push(prefix)
+    if zero_pad_width > total {
+        out.push(std.text.repeat("0", zero_pad_width - total))
+    }
+    out.push(digits)
+    out
+}
+
+priv fn format_fixed_float(
+    val: f64,
+    prec: u64,
+    flags: FmtFlags,
+    zero_pad_width: u64,
+    ensure_dot: bool,
+    strip_trailing_zeros: bool,
+) -> str {
+    let neg: bool = val < 0.0 || (val == 0.0 && (val.to_bits() >> 63u64) != 0u64)
+    let mag: f64 = val.abs()
+    let clamped_prec: u64 = if prec > 18 { 18 } else { prec }
+    let raw: str = std.text.fmt_f64_fixed(mag, clamped_prec)
+    // Pad extra zeros if caller requested precision > 18
+    if prec > 18 {
+        raw.push(std.text.repeat("0", prec - 18))
+    }
+    let body: str = raw
+    if strip_trailing_zeros && body.contains(".") {
+        let end: u64 = body.len()
+        while end > 0 && body.byte(end - 1) == '0' {
+            end -= 1
+        }
+        if end > 0 && body.byte(end - 1) == '.' && !ensure_dot {
+            end -= 1
+        }
+        body = body[0..end].clone()
+    } else if ensure_dot && !body.contains(".") {
+        body.push(".")
+    }
+    apply_sign_and_pad(neg, "", body, flags, zero_pad_width, 0)
+}
+
+priv fn format_sci_float(
+    val: f64,
+    prec: u64,
+    flags: FmtFlags,
+    zero_pad_width: u64,
+    ensure_dot: bool,
+    strip_trailing_zeros: bool,
+    upper: bool,
+) -> str {
+    let neg: bool = val < 0.0 || (val == 0.0 && (val.to_bits() >> 63u64) != 0u64)
+    let mag: f64 = val.abs()
+    let clamped_prec: u64 = if prec > 18 { 18 } else { prec }
+    let raw: str = std.text.fmt_f64_sci(mag, clamped_prec)
+    // Split at 'e' or 'E' to normalize exponent to at least 2 digits (`e+05`, `e-02`)
+    let epos: u64 = raw.find("e") catch {
+        NotFound { .. } => raw.find("E") catch { NotFound { .. } => raw.len() }
+    }
+    let mant: str = raw[0..epos].clone()
+    if prec > 18 {
+        mant.push(std.text.repeat("0", prec - 18))
+    }
+    if strip_trailing_zeros && mant.contains(".") {
+        let end: u64 = mant.len()
+        while end > 0 && mant.byte(end - 1) == '0' {
+            end -= 1
+        }
+        if end > 0 && mant.byte(end - 1) == '.' && !ensure_dot {
+            end -= 1
+        }
+        mant = mant[0..end].clone()
+    } else if ensure_dot && !mant.contains(".") {
+        mant.push(".")
+    }
+    let exp_part: str = if epos < raw.len() { raw[epos + 1..raw.len()].clone() } else { "+00" }
+    let exp_sign: str = "+"
+    let exp_digits: str = exp_part.clone()
+    if exp_part.starts_with("-") {
+        exp_sign = "-"
+        exp_digits = exp_part[1..exp_part.len()].clone()
+    } else if exp_part.starts_with("+") {
+        exp_digits = exp_part[1..exp_part.len()].clone()
+    }
+    let norm_exp: str = if upper { "E" } else { "e" }
+    norm_exp.push(exp_sign)
+    if exp_digits.len() < 2 {
+        norm_exp.push("0")
+    }
+    norm_exp.push(exp_digits)
+
+    let body: str = mant
+    body.push(norm_exp)
+    apply_sign_and_pad(neg, "", body, flags, zero_pad_width, 0)
+}
+
+priv fn format_general_float(
+    val: f64,
+    prec: u64,
+    flags: FmtFlags,
+    zero_pad_width: u64,
+    upper: bool,
+) -> str {
+    let sig: u64 = if prec == 0 { 1 } else { prec }
+    let mag: f64 = val.abs()
+    let exp10: i64 = if mag == 0.0 {
+        0i64
+    } else {
+        // Use exact rounded scientific output to get the post-rounding base-10 exponent
+        let clamped_d: u64 = if sig - 1 > 18 { 18 } else { sig - 1 }
+        let probe: str = std.text.fmt_f64_sci(mag, clamped_d)
+        let epos: u64 = probe.find("e") catch {
+            NotFound { .. } => probe.find("E") catch { NotFound { .. } => probe.len() }
+        }
+        if epos + 1 < probe.len() {
+            let eslice: str = probe[epos + 1..probe.len()].clone()
+            std.text.parse_i64(eslice) catch {
+                std.Malformed { .. } | std.Overflow { .. } => mag.log10().floor().to_i64()
+            }
+        } else {
+            0i64
+        }
+    }
+    let strip: bool = !flags.alt
+    if exp10 < -4i64 || exp10 >= sig.to_i64() {
+        format_sci_float(val, sig - 1, flags, zero_pad_width, flags.alt, strip, upper)
+    } else {
+        let frac_digits_i: i64 = sig.to_i64() - 1i64 - exp10
+        let frac_digits: u64 = if frac_digits_i > 0i64 { frac_digits_i.to_u64() } else { 0 }
+        format_fixed_float(val, frac_digits, flags, zero_pad_width, flags.alt, strip)
+    }
+}
+
+priv fn expect_fmt_num(vm: Vm, v: Val, span: Span) -> f64 fails { JsonnetError } {
+    match v {
+        .Num(n) => n,
+        other => fail vm.make_error(.FormatError, span, "format code expects number, got ${other.type_name()}"),
+    }
+}
+
+priv fn fetch_next_val(
+    mut vm: Vm,
+    is_obj: bool,
+    obj_id: u64,
+    arr_thunks: [u64],
+    mut arr_idx: u64,
+    mkey: str,
+    has_mkey: bool,
+    span: Span,
+) -> Val fails { JsonnetError } {
+    if is_obj {
+        if !has_mkey {
+            fail vm.make_error(.FormatError, span, "mapping keys required when formatting with an object")
+        }
+        if !obj_has_field(vm, obj_id, mkey, true) {
+            fail vm.make_error(.FormatError, span, "no such format field: $mkey")
+        }
+        return obj_get_field(mut vm, obj_id, mkey, span)?
+    }
+    if has_mkey {
+        fail vm.make_error(.FormatError, span, "mapping key '($mkey)' requires an object")
+    }
+    if arr_idx >= arr_thunks.len {
+        fail vm.make_error(.FormatError, span, "not enough values to format string")
+    }
+    let tid: u64 = arr_thunks[arr_idx]
+    arr_idx += 1
+    force_thunk(mut vm, tid)?
+}
+
+/// Format `fmt` using `vals` per Google Jsonnet `std.format` / `%` semantics.
+pub fn format_string(mut vm: Vm, fmt: str, vals: Val, span: Span) -> str fails { JsonnetError } {
+    let is_obj: bool = false
+    let obj_id: u64 = 0
+    let arr_thunks: Vec<u64> = []
+    match vals {
+        .Obj(oid) => {
+            is_obj = true
+            obj_id = oid
+        },
+        .Arr(aid) => {
+            arr_thunks = vm.arrays[aid].clone()
+        },
+        single => {
+            let tid: u64 = vm.alloc_thunk(ThunkState.Evaluated(single.clone()))
+            arr_thunks.push(tid)
+        },
+    }
+
+    let bytes: [u8] = fmt
+    let n: u64 = bytes.len
+    let i: u64 = 0
+    let arr_idx: u64 = 0
+    let out: str = ""
+
+    while i < n {
+        if bytes[i] != '%' {
+            let start: u64 = i
+            i += 1
+            while i < n && bytes[i] != '%' {
+                i += 1
+            }
+            out.push(fmt[start..i])
+            continue
+        }
+
+        // Consume '%'
+        i += 1
+        if i >= n {
+            fail vm.make_error(.FormatError, span, "truncated format code")
+        }
+        if bytes[i] == '%' {
+            out.push("%")
+            i += 1
+            continue
+        }
+
+        // 1. Optional mapping key: (key)
+        let has_mkey: bool = false
+        let mkey: str = ""
+        if bytes[i] == '(' {
+            has_mkey = true
+            i += 1
+            let kstart: u64 = i
+            while i < n && bytes[i] != ')' {
+                i += 1
+            }
+            if i >= n {
+                fail vm.make_error(.FormatError, span, "truncated format mapping key")
+            }
+            mkey = fmt[kstart..i].clone()
+            i += 1
+            if i >= n {
+                fail vm.make_error(.FormatError, span, "truncated format code")
+            }
+        }
+
+        // 2. Conversion flags
+        let flags: FmtFlags = FmtFlags {
+            alt: false,
+            zero: false,
+            left: false,
+            blank: false,
+            sign: false,
+        }
+        while i < n {
+            let fb: u8 = bytes[i]
+            if fb == '#' {
+                flags.alt = true
+            } else if fb == '0' {
+                flags.zero = true
+            } else if fb == '-' {
+                flags.left = true
+            } else if fb == ' ' {
+                flags.blank = true
+            } else if fb == '+' {
+                flags.sign = true
+            } else {
+                break
+            }
+            i += 1
+        }
+        if i >= n {
+            fail vm.make_error(.FormatError, span, "truncated format code")
+        }
+
+        // 3. Field width
+        let width_spec: FmtWidth = .None
+        if bytes[i] == '*' {
+            width_spec = .Star
+            i += 1
+        } else if bytes[i] >= '0' && bytes[i] <= '9' {
+            let w: u64 = 0
+            while i < n && bytes[i] >= '0' && bytes[i] <= '9' {
+                w = w * 10 + (bytes[i] - '0').to_u64()
+                i += 1
+            }
+            width_spec = .Fixed(w)
+        }
+        if i >= n {
+            fail vm.make_error(.FormatError, span, "truncated format code")
+        }
+
+        // 4. Optional precision
+        let prec_spec: Option<FmtWidth> = .None
+        if bytes[i] == '.' {
+            i += 1
+            if i >= n {
+                fail vm.make_error(.FormatError, span, "truncated format precision")
+            }
+            if bytes[i] == '*' {
+                prec_spec = .Some(.Star)
+                i += 1
+            } else {
+                let pr: u64 = 0
+                while i < n && bytes[i] >= '0' && bytes[i] <= '9' {
+                    pr = pr * 10 + (bytes[i] - '0').to_u64()
+                    i += 1
+                }
+                prec_spec = .Some(.Fixed(pr))
+            }
+        }
+        if i >= n {
+            fail vm.make_error(.FormatError, span, "truncated format code")
+        }
+
+        // 5. Optional length modifiers (h, l, L) — ignored per Jsonnet spec
+        while i < n && (bytes[i] == 'h' || bytes[i] == 'l' || bytes[i] == 'L') {
+            i += 1
+        }
+        if i >= n {
+            fail vm.make_error(.FormatError, span, "truncated format code")
+        }
+
+        // 6. Conversion type
+        let conv: u8 = bytes[i]
+        i += 1
+
+        // Resolve width and precision
+        let width: u64 = match width_spec {
+            .None => 0,
+            .Fixed(w) => w,
+            .Star => {
+                if is_obj {
+                    fail vm.make_error(.FormatError, span, "cannot use * width with object")
+                }
+                let wv: Val = fetch_next_val(mut vm, false, 0, arr_thunks.view_of(), mut arr_idx, "", false, span)?
+                let wn: f64 = expect_fmt_num(vm, wv, span)?
+                if wn < 0.0 {
+                    flags.left = true
+                    (-wn).trunc().to_u64()
+                } else {
+                    wn.trunc().to_u64()
+                }
+            },
+        }
+        let prec_opt: Option<u64> = match prec_spec {
+            .None => .None,
+            .Some(.Fixed(pr)) => .Some(pr),
+            .Some(.Star) => {
+                if is_obj {
+                    fail vm.make_error(.FormatError, span, "cannot use * precision with object")
+                }
+                let pv: Val = fetch_next_val(mut vm, false, 0, arr_thunks.view_of(), mut arr_idx, "", false, span)?
+                let pn: f64 = expect_fmt_num(vm, pv, span)?
+                let pu: u64 = if pn < 0.0 { 0 } else { pn.trunc().to_u64() }
+                .Some(pu)
+            },
+            .Some(.None) => .None,
+        }
+
+        let val: Val = fetch_next_val(mut vm, is_obj, obj_id, arr_thunks.view_of(), mut arr_idx, mkey, has_mkey, span)?
+        let zero_pad: u64 = if flags.zero && !flags.left { width } else { 0 }
+        let iprec: u64 = prec_opt ?? 0
+        let fpprec: u64 = prec_opt ?? 6
+
+        let piece: str = if conv == 's' {
+            val_to_string(mut vm, val, span)?
+        } else if conv == 'd' || conv == 'i' || conv == 'u' {
+            let num: f64 = expect_fmt_num(vm, val, span)?
+            let neg: bool = num <= -1.0
+            let mag: u64 = num.abs().trunc().to_u64()
+            let digits: str = format_uint_radix(mag, 10, false)
+            apply_sign_and_pad(neg, "", digits, flags, zero_pad, iprec)
+        } else if conv == 'o' {
+            let num: f64 = expect_fmt_num(vm, val, span)?
+            let neg: bool = num <= -1.0
+            let mag: u64 = num.abs().trunc().to_u64()
+            let digits: str = format_uint_radix(mag, 8, false)
+            let pfx: str = if flags.alt && mag != 0 { "0" } else { "" }
+            apply_sign_and_pad(neg, pfx, digits, flags, zero_pad, iprec)
+        } else if conv == 'x' || conv == 'X' {
+            let num: f64 = expect_fmt_num(vm, val, span)?
+            let neg: bool = num <= -1.0
+            let mag: u64 = num.abs().trunc().to_u64()
+            let upper: bool = conv == 'X'
+            let digits: str = format_uint_radix(mag, 16, upper)
+            let pfx: str = if flags.alt && mag != 0 {
+                if upper { "0X" } else { "0x" }
+            } else {
+                ""
+            }
+            apply_sign_and_pad(neg, pfx, digits, flags, zero_pad, iprec)
+        } else if conv == 'f' || conv == 'F' {
+            let num: f64 = expect_fmt_num(vm, val, span)?
+            format_fixed_float(num, fpprec, flags, zero_pad, flags.alt, false)
+        } else if conv == 'e' || conv == 'E' {
+            let num: f64 = expect_fmt_num(vm, val, span)?
+            format_sci_float(num, fpprec, flags, zero_pad, flags.alt, false, conv == 'E')
+        } else if conv == 'g' || conv == 'G' {
+            let num: f64 = expect_fmt_num(vm, val, span)?
+            format_general_float(num, fpprec, flags, zero_pad, conv == 'G')
+        } else if conv == 'c' {
+            match val {
+                .Num(num) => {
+                    let cp_i: i64 = num.trunc().to_i64()
+                    if cp_i < 0i64 || cp_i > 0x10FFFFi64 || (cp_i >= 0xD800i64 && cp_i <= 0xDFFFi64) {
+                        fail vm.make_error(.FormatError, span, "invalid Unicode codepoint in %c: $cp_i")
+                    }
+                    std.text.from_scalar(cp_i.to_u32())
+                },
+                .Str(s) => {
+                    let cnt: u64 = 0
+                    for _ in s.chars() {
+                        cnt += 1
+                    }
+                    if cnt != 1 {
+                        fail vm.make_error(.FormatError, span, "%c requires a single-character string, got length $cnt")
+                    }
+                    s
+                },
+                other => fail vm.make_error(.FormatError, span, "%c requires number or single-char string, got ${other.type_name()}"),
+            }
+        } else {
+            fail vm.make_error(.FormatError, span, "unrecognized format conversion specifier")
+        }
+
+        // Pad to field width (counting Unicode scalar chars for alignment)
+        let piece_chars: u64 = 0
+        for _ in piece.chars() {
+            piece_chars += 1
+        }
+        if width > piece_chars {
+            let pad: str = std.text.repeat(" ", width - piece_chars)
+            if flags.left {
+                out.push(piece)
+                out.push(pad)
+            } else {
+                out.push(pad)
+                out.push(piece)
+            }
+        } else {
+            out.push(piece)
+        }
+
+        if out.len() > vm.limits.max_string_bytes {
+            fail vm.make_error(.RuntimeError, span, "formatted string exceeds max_string_bytes")
+        }
+    }
+
+    if !is_obj && arr_idx < arr_thunks.len() {
+        fail vm.make_error(.FormatError, span, "too many values to format string")
+    }
+    out
+}

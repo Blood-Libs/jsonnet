@@ -1,0 +1,233 @@
+/// Comprehensive tests for the Jsonnet standard library (`std.*` — 125+ builtins).
+namespace jsonnet
+
+test "std types & introspection" {
+    let src: str = """
+        {
+            t_null: std.type(null),
+            t_bool: std.type(true),
+            t_num: std.type(1),
+            t_str: std.type('a'),
+            t_arr: std.type([]),
+            t_obj: std.type({}),
+            t_fn: std.type(function(x) x),
+            is_checks: [
+                std.isNull(null),
+                std.isBoolean(false),
+                std.isNumber(3.14),
+                std.isString('hi'),
+                std.isArray([1]),
+                std.isObject({}),
+                std.isFunction(std.id),
+            ],
+            lens: [
+                std.length('héllo😀'),
+                std.length([1, 2, 3]),
+                std.length({ a: 1, b:: 2, c: 3 }),
+                std.length(function(a, b, c=1) a),
+            ],
+            eq: [
+                std.equals({ a: 1, b:: 2 }, { a: 1, c:: 9 }),
+                std.primitiveEquals(1, 1),
+                std.primitiveEquals(1, '1'),
+                std.assertEqual([1, 2], [1, 2]),
+                std.xor(true, false),
+                std.xnor(true, true),
+            ],
+        }
+    """
+    let out: str = eval_to_json(src)?
+    assert out == "{\"eq\":[true,true,false,true,true,true],\"is_checks\":[true,true,true,true,true,true,true],\"lens\":[6,3,2,3],\"t_arr\":\"array\",\"t_bool\":\"boolean\",\"t_fn\":\"function\",\"t_null\":\"null\",\"t_num\":\"number\",\"t_obj\":\"object\",\"t_str\":\"string\"}"
+}
+
+test "std math functions" {
+    let src: str = """
+        {
+            abs: [std.abs(-5), std.abs(3.5)],
+            sign: [std.sign(-4), std.sign(0), std.sign(9)],
+            round: [std.floor(2.9), std.ceil(2.1), std.round(2.5), std.round(-2.5)],
+            minmax: [std.min(3, 7), std.max(3, 7), std.clamp(15, 0, 10), std.clamp(-2, 0, 10)],
+            mod_ops: [std.mod(10, 3), std.modulo(10, 3), std.pow(2, 10), std.sqrt(81)],
+            parity: [std.isEven(4), std.isOdd(5), std.isInteger(3.0), std.isDecimal(3.5)],
+            agg: [std.sum([1, 2, 3, 4]), std.avg([2, 4, 6]), std.avg([], onEmpty=0)],
+            trig_ok: std.abs(std.sin(std.pi / 2) - 1) < 1e-12
+                && std.abs(std.cos(0) - 1) < 1e-12
+                && std.abs(std.tan(0)) < 1e-12
+                && std.abs(std.log(std.exp(2)) - 2) < 1e-12
+                && std.abs(std.log2(8) - 3) < 1e-12
+                && std.abs(std.log10(1000) - 3) < 1e-12
+                && std.abs(std.hypot(3, 4) - 5) < 1e-12
+                && std.abs(std.deg2rad(180) - std.pi) < 1e-12
+                && std.abs(std.rad2deg(std.pi) - 180) < 1e-12,
+            frexp: [std.mantissa(8), std.exponent(8)],
+        }
+    """
+    let out: str = eval_to_json(src)?
+    assert out == "{\"abs\":[5,3.5],\"agg\":[10,4,0],\"frexp\":[0.5,4],\"minmax\":[3,7,10,0],\"mod_ops\":[1,1,1024,9],\"parity\":[true,true,true,true],\"round\":[2,3,3,-3],\"sign\":[-1,0,1],\"trig_ok\":true}"
+}
+
+test "std.format and % operator" {
+    let src: str = """
+        {
+            basic: 'Hello %s, count=%d!' % ['world', 42],
+            named: 'Hi %(name)s (id=%(id)04d)!' % { name: 'Leo', id: 7 },
+            hex_oct: '%x %X %#x %#X %o %#o' % [255, 255, 255, 255, 63, 63],
+            flt: '%.2f %+08.2f %.1e %.1E %g' % [3.14159, 3.5, 1234.0, 1234.0, 0.0001],
+            align: '[%-5s][%5s][%c][%%]' % ['ab', 'ab', 65],
+            star: '%*.*f' % [8, 2, 1.5],
+            single: 'val=%d' % 99,
+            std_fmt: std.format(str='x=%i', vals=[-12]),
+        }
+    """
+    let out: str = eval_to_json(src)?
+    assert out == "{\"align\":\"[ab   ][   ab][A][%]\",\"basic\":\"Hello world, count=42!\",\"flt\":\"3.14 +0003.50 1.2e+03 1.2E+03 0.0001\",\"hex_oct\":\"ff FF 0xff 0XFF 77 077\",\"named\":\"Hi Leo (id=0007)!\",\"single\":\"val=99\",\"star\":\"    1.50\",\"std_fmt\":\"x=-12\"}"
+}
+
+test "std strings, escaping, parsing, UTF-8, base64, and crypto hashes" {
+    let src: str = """
+        {
+            cp: [std.codepoint('A'), std.char(65), std.codepoint('😀'), std.char(128512)],
+            sub: [std.substr('héllo', 1, 3), std.startsWith('foobar', 'foo'), std.endsWith('foobar', 'bar')],
+            case: [std.asciiLower('AbC1'), std.asciiUpper('AbC1'), std.equalsIgnoreCase('Foo', 'fOO')],
+            rep: std.strReplace('a-b-c', '-', '_'),
+            splits: [
+                std.split('a:b:c', ':'),
+                std.splitLimit('a:b:c:d', ':', 1),
+                std.splitLimitR('a:b:c:d', ':', 1),
+                std.splitLimit('a:b:c', ':', -1),
+            ],
+            joins: [
+                std.join(',', ['a', null, 'b', 'c']),
+                std.join([0], [[1, 2], null, [3]]),
+                std.lines(['x', 'y']),
+                std.deepJoin(['a', ['b', ['c']]]),
+            ],
+            chars: [std.stringChars('ab'), std.findSubstr('ab', 'ababxab'), std.isEmpty('')],
+            strips: [
+                std.stripChars('  hi!! ', ' !'),
+                std.lstripChars('xxhi', 'x'),
+                std.rstripChars('hixx', 'x'),
+                std.trim(' \t\nhi\r\n '),
+            ],
+            esc: [
+                std.escapeStringJson('a"b\nc'),
+                std.escapeStringBash("it's"),
+                std.escapeStringDollars('$100'),
+                std.escapeStringXML('<a & "b">'),
+            ],
+            parse_nums: [std.parseInt('-42'), std.parseOctal('755'), std.parseHex('ff')],
+            utf8: [std.encodeUTF8('Hi'), std.decodeUTF8([72, 105])],
+            b64: [
+                std.base64('hello'),
+                std.base64([104, 101, 108, 108, 111]),
+                std.base64Decode('aGVsbG8='),
+                std.base64DecodeBytes('aGVsbG8='),
+            ],
+            md5_abc: std.md5('abc'),
+            sha1_abc: std.sha1('abc'),
+            sha256_abc: std.sha256('abc'),
+            sha512_len: std.length(std.sha512('abc')),
+            res_path: std.resolvePath('a/b/c.jsonnet', 'd.libsonnet'),
+        }
+    """
+    let v: Value = eval(src)?
+    assert v.get_view("md5_abc") is .Some(.Str("900150983cd24fb0d6963f7d28e17f72"))
+    assert v.get_view("sha1_abc") is .Some(.Str("a9993e364706816aba3e25717850c26c9cd0d89d"))
+    assert v.get_view("sha256_abc") is .Some(.Str("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+    let .Some(.Num(sha512_len)) = v.get_view("sha512_len") else {
+        assert false
+        return
+    }
+    assert sha512_len == 128.0
+    assert v.get_view("res_path") is .Some(.Str("a/b/d.libsonnet"))
+    assert eval_to_json("std.parseJson('{\"a\":[1,true,null]}')")? == "{\"a\":[1,true,null]}"
+}
+
+test "std arrays and sets (including keyF)" {
+    let src: str = """
+        {
+            mk: std.makeArray(4, function(i) i * i),
+            rng: std.range(2, 5),
+            rng_empty: std.range(5, 2),
+            sl: std.slice([10, 20, 30, 40, 50], 1, 5, 2),
+            m: std.map(function(x) x + 1, [1, 2, 3]),
+            mi: std.mapWithIndex(function(i, x) [i, x], ['a', 'b']),
+            f: std.filter(function(x) x % 2 == 0, [1, 2, 3, 4, 5]),
+            fm: std.filterMap(function(x) x > 1, function(x) x * 10, [1, 2, 3]),
+            flatm: std.flatMap(function(x) [x, x], [1, 2]),
+            flatm_s: std.flatMap(function(c) c + c, 'ab'),
+            fl: std.foldl(function(acc, x) acc + x, ['a', 'b', 'c'], ''),
+            fr: std.foldr(function(x, acc) acc + x, ['a', 'b', 'c'], ''),
+            flat: std.flattenArrays([[1, 2], [3], [4, 5]]),
+            flat_deep: std.flattenDeepArray([1, [2, [3, 4]], 5]),
+            rev: std.reverse([1, 2, 3]),
+            srt: std.sort([3, 1, 2, 1]),
+            srt_kf: std.sort([{ k: 2 }, { k: 1 }, { k: 3 }], function(x) x.k),
+            unq: std.uniq([1, 1, 2, 2, 2, 3, 1]),
+            st: std.set([3, 1, 2, 1, 3]),
+            smem: [std.setMember(2, [1, 2, 3]), std.setMember(4, [1, 2, 3])],
+            sunion: std.setUnion([1, 3, 5], [2, 3, 4]),
+            sinter: std.setInter([1, 2, 3, 4], [2, 4, 6]),
+            sdiff: std.setDiff([1, 2, 3, 4], [2, 4]),
+            mem: [std.member([1, 2, 3], 2), std.member('hello', 'ell'), std.member('hello', '')],
+            cnt: std.count([1, 2, 1, 3, 1], 1),
+            fnd: std.find(1, [1, 2, 1, 3]),
+            rem: [std.remove([1, 2, 1], 1), std.removeAt([10, 20, 30], 1)],
+            bools: [std.all([true, true]), std.all([true, false]), std.any([false, true]), std.any([])],
+            minmax_arr: [std.minArray([3, 1, 2]), std.maxArray([3, 1, 2]), std.minArray([], onEmpty=-1)],
+            rep: [std.repeat('ab', 3), std.repeat([1, 2], 2)],
+        }
+    """
+    let v: Value = eval(src)?
+    assert v.get_view("mk") is .Some(.Arr(_))
+    assert Value.to_json(eval("std.setUnion([1, 3, 5], [2, 3, 4])")?) == "[1,2,3,4,5]"
+    assert Value.to_json(eval("std.setInter([1, 2, 3, 4], [2, 4, 6])")?) == "[2,4]"
+    assert Value.to_json(eval("std.setDiff([1, 2, 3, 4], [2, 4])")?) == "[1,3]"
+    assert Value.to_json(eval("std.sort([{ k: 2 }, { k: 1 }, { k: 3 }], function(x) x.k)")?) == "[{\"k\":1},{\"k\":2},{\"k\":3}]"
+    assert Value.to_json(eval("std.flattenDeepArray([1, [2, [3, 4]], 5])")?) == "[1,2,3,4,5]"
+    assert Value.to_json(eval("std.foldr(function(x, acc) acc + x, ['a', 'b', 'c'], '')")?) == "\"cba\""
+}
+
+test "std objects, prune, and RFC 7396 mergePatch" {
+    let src: str = """
+        local o = { b: 2, a: 1, h:: 99 };
+        {
+            fields: std.objectFields(o),
+            fields_all: std.objectFieldsAll(o),
+            has: [std.objectHas(o, 'a'), std.objectHas(o, 'h'), std.objectHasAll(o, 'h')],
+            vals: std.objectValues(o),
+            vals_all: std.objectValuesAll(o),
+            kvs: std.objectKeysValues(o),
+            mk: std.mapWithKey(function(k, v) k + '=' + v, o),
+            gets: [std.get(o, 'a'), std.get(o, 'h'), std.get(o, 'h', 'miss', false), std.get(o, 'z', 'def')],
+            pruned: std.prune({ a: 1, b: null, c: [], d: { e: null, f: {} }, g: [1, null, {}, [2]] }),
+            mp1: std.mergePatch({ a: 'b', c: { d: 'e', f: 'g' } }, { a: 'z', c: { f: null } }),
+            mp2: std.mergePatch({ a: 'b' }, { a: null, c: { d: 1, e: null } }),
+            mp3: std.mergePatch({ a: 1 }, [1, 2]),
+        }
+    """
+    let out: str = eval_to_json(src)?
+    let expected: str = "{\"fields\":[\"a\",\"b\"],\"fields_all\":[\"a\",\"b\",\"h\"],\"gets\":[1,99,\"miss\",\"def\"],\"has\":[true,false,true],\"kvs\":[{\"key\":\"a\",\"value\":1},{\"key\":\"b\",\"value\":2}],\"mk\":{\"a\":\"a=1\",\"b\":\"b=2\"},\"mp1\":{\"a\":\"z\",\"c\":{\"d\":\"e\"}},\"mp2\":{\"c\":{\"d\":1}},\"mp3\":[1,2],\"pruned\":{\"a\":1,\"g\":[1,[2]]},\"vals\":[1,2],\"vals_all\":[1,2,99]}"
+    assert out == expected
+}
+
+test "std manifestors: JSON, YAML, INI, TOML, Python, XML JsonML" {
+    assert eval_to_json("std.manifestJsonMinified({ b: 2, a: [1, true] })")? == "\"{\\\"a\\\":[1,true],\\\"b\\\":2}\""
+    assert eval_to_json("std.manifestJsonEx({ a: 1 }, '  ')")? == "\"{\\n  \\\"a\\\": 1\\n}\""
+    assert eval_to_json("std.manifestJsonEx([], '  ')")? == "\"[\\n\\n]\""
+
+    let yaml_v: Value = eval("std.manifestYamlDoc({ a: [1, 2], b: { c: 'hi' } }, indent_array_in_object=true, quote_keys=false)")?
+    assert yaml_v is .Str("a:\n  - 1\n  - 2\nb:\n  c: \"hi\"")
+
+    let ini_v: Value = eval("std.manifestIni({ main: { k: 'v' }, sections: { s1: { x: [1, 2] } } })")?
+    assert ini_v is .Str("k = v\n[s1]\nx = 1\nx = 2\n")
+
+    let toml_v: Value = eval("std.manifestTomlEx({ title: 'demo', db: { port: 5432, ok: true } }, '  ')")?
+    assert toml_v is .Str("title = \"demo\"\n\n[db]\n  ok = true\n  port = 5432")
+
+    let py_v: Value = eval("std.manifestPython({ a: true, b: null, c: false })")?
+    assert py_v is .Str("{\"a\": True, \"b\": None, \"c\": False}")
+
+    let xml_v: Value = eval("std.manifestXmlJsonml(['div', { id: 'main' }, ['p', 'hello']])")?
+    assert xml_v is .Str("<div id=\"main\"><p>hello</p></div>")
+}

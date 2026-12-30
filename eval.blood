@@ -1,0 +1,1917 @@
+/// Lazy Jsonnet evaluator (`Vm`) with arena-indexed thunks, environments,
+/// prototype object inheritance (`self`/`super`/`$`, `+:`, `:`, `::`, `:::`),
+/// in-memory `import`/`importstr`/`importbin`, `extVar`, and `tlaVar`.
+namespace jsonnet
+
+/// Pure in-memory Jsonnet Virtual Machine (`caps: []`, zero host I/O).
+pub struct Vm {
+    pub ast: AstPool,
+    pub thunks: Vec<ThunkState>,
+    pub envs: Vec<EnvData>,
+    pub arrays: Vec<Vec<u64>>,
+    pub layers: Vec<LayerData>,
+    pub objects: Vec<ObjData>,
+    pub funcs: Vec<FuncData>,
+    pub files: std.SecureMap<str, str>,
+    pub import_cache: std.SecureMap<str, Val>,
+    pub import_in_progress: Vec<str>,
+    pub ext_vars: std.SecureMap<str, u64>,
+    pub tla_vars: std.SecureMap<str, u64>,
+    pub std_obj_id: u64,
+    pub limits: EvalLimits,
+    pub steps: u64,
+    pub stack_depth: u64,
+    pub call_stack: Vec<StackFrame>,
+    pub sip_key: std.crypto.SipKey,
+    pub traces: Vec<str>,
+}
+
+/// Create a new Jsonnet VM with default `EvalLimits`.
+pub fn Vm.new() -> Vm {
+    Vm.with_limits(EvalLimits.default())
+}
+
+/// Create a new Jsonnet VM with custom `EvalLimits`.
+pub fn Vm.with_limits(limits: EvalLimits) -> Vm {
+    let key: std.crypto.SipKey = pure_sip_key()
+    let vm: Vm = Vm {
+        ast: AstPool.new(),
+        thunks: [],
+        envs: [],
+        arrays: [],
+        layers: [],
+        objects: [],
+        funcs: [],
+        files: new_smap(key),
+        import_cache: new_smap(key),
+        import_in_progress: [],
+        ext_vars: new_smap(key),
+        tla_vars: new_smap(key),
+        std_obj_id: 0,
+        limits,
+        steps: 0,
+        stack_depth: 0,
+        call_stack: [],
+        sip_key: key,
+        traces: [],
+    }
+    let std_id: u64 = build_std_object(mut vm)
+    vm.std_obj_id = std_id
+    vm
+}
+
+/// Register an in-memory file available to `import`, `importstr`, and `importbin`.
+pub fn Vm.add_file(mut vm: Vm, path: str, content: str) {
+    let norm: str = normalize_virtual_path(path)
+    vm.files.insert(move norm, content.clone())
+}
+
+/// Register a string external variable accessible via `std.extVar(name)`.
+pub fn Vm.add_ext_var(mut vm: Vm, name: str, value: str) {
+    let tid: u64 = vm.alloc_thunk(ThunkState.Evaluated(Val.Str(value.clone())))
+    vm.ext_vars.insert(name.clone(), tid)
+}
+
+/// Register a Jsonnet code external variable evaluated lazily on `std.extVar(name)`.
+pub fn Vm.add_ext_code(mut vm: Vm, name: str, code: str) {
+    let path: str = "<extcode:$name>"
+    let tid: u64 = vm.alloc_thunk(ThunkState.PendingCode { code: code.clone(), path: move path })
+    vm.ext_vars.insert(name.clone(), tid)
+}
+
+/// Register a string Top-Level Argument (TLA) passed when the top-level evaluates to a function.
+pub fn Vm.add_tla_var(mut vm: Vm, name: str, value: str) {
+    let tid: u64 = vm.alloc_thunk(ThunkState.Evaluated(Val.Str(value.clone())))
+    vm.tla_vars.insert(name.clone(), tid)
+}
+
+/// Register a Jsonnet code Top-Level Argument (TLA) evaluated lazily if referenced.
+pub fn Vm.add_tla_code(mut vm: Vm, name: str, code: str) {
+    let path: str = "<tlacode:$name>"
+    let tid: u64 = vm.alloc_thunk(ThunkState.PendingCode { code: code.clone(), path: move path })
+    vm.tla_vars.insert(name.clone(), tid)
+}
+
+/// Evaluate a Jsonnet source string to a materialized `Value`.
+pub fn Vm.eval(mut vm: Vm, src: str) -> Value fails { JsonnetError } {
+    vm.eval_named("<input>", src)?
+}
+
+/// Evaluate a named Jsonnet source string to a materialized `Value`.
+pub fn Vm.eval_named(mut vm: Vm, filename: str, src: str) -> Value fails { JsonnetError } {
+    let val: Val = vm.eval_raw(filename, src)?
+    materialize_value(mut vm, val, Span.none())?
+}
+
+/// Evaluate a Jsonnet source string and manifest to compact JSON.
+pub fn Vm.eval_to_json(mut vm: Vm, src: str) -> str fails { JsonnetError } {
+    let val: Val = vm.eval_raw("<input>", src)?
+    manifest_json(mut vm, val, .Minify, "", "\n", ":", Span.none())?
+}
+
+/// Evaluate a Jsonnet source string and manifest to pretty-printed JSON with `indent` spaces.
+pub fn Vm.eval_to_json_pretty(mut vm: Vm, src: str, indent: u64) -> str fails { JsonnetError } {
+    let val: Val = vm.eval_raw("<input>", src)?
+    if indent == 0 {
+        return manifest_json(mut vm, val, .Minify, "", "\n", ":", Span.none())?
+    }
+    let pad: str = std.text.repeat(" ", indent)
+    manifest_json(mut vm, val, .Manifest, pad, "\n", ": ", Span.none())?
+}
+
+/// Evaluate a Jsonnet source string and manifest to YAML.
+pub fn Vm.eval_to_yaml(mut vm: Vm, src: str) -> str fails { JsonnetError } {
+    let val: Val = vm.eval_raw("<input>", src)?
+    manifest_yaml_doc(
+        mut vm,
+        val,
+        YamlOptions { indent_array_in_object: false, quote_keys: false, quote_values: false, c_document_end: true },
+        Span.none(),
+    )?
+}
+
+/// Top-level convenience: evaluate Jsonnet source with a fresh VM into a `Value`.
+pub fn eval(src: str) -> Value fails { JsonnetError } {
+    let vm: Vm = Vm.new()
+    vm.eval(src)?
+}
+
+/// Top-level convenience: evaluate Jsonnet source with a fresh VM to compact JSON.
+pub fn eval_to_json(src: str) -> str fails { JsonnetError } {
+    let vm: Vm = Vm.new()
+    vm.eval_to_json(src)?
+}
+
+/// Top-level convenience: evaluate Jsonnet source with a fresh VM to pretty JSON.
+pub fn eval_to_json_pretty(src: str, indent: u64) -> str fails { JsonnetError } {
+    let vm: Vm = Vm.new()
+    vm.eval_to_json_pretty(src, indent)?
+}
+
+// --- Arena allocators & execution state helpers ---
+
+pub fn Vm.alloc_thunk(mut vm: Vm, move state: ThunkState) -> u64 {
+    let id: u64 = vm.thunks.len()
+    vm.thunks.push(move state)
+    id
+}
+
+pub fn Vm.alloc_env(mut vm: Vm, parent: Option<u64>) -> u64 {
+    let id: u64 = vm.envs.len()
+    vm.envs.push(EnvData { parent, bindings: new_smap(vm.sip_key) })
+    id
+}
+
+pub fn Vm.alloc_arr(mut vm: Vm, move items: Vec<u64>) -> u64 {
+    let id: u64 = vm.arrays.len()
+    vm.arrays.push(move items)
+    id
+}
+
+pub fn Vm.alloc_arr_vals(mut vm: Vm, move vals: Vec<Val>) -> u64 {
+    let thunks: Vec<u64> = Vec.with_capacity(vals.len())
+    for v in move vals {
+        let tid: u64 = vm.alloc_thunk(ThunkState.Evaluated(move v))
+        thunks.push(tid)
+    }
+    vm.alloc_arr(move thunks)
+}
+
+pub fn Vm.alloc_layer(mut vm: Vm, move layer: LayerData) -> u64 {
+    let id: u64 = vm.layers.len()
+    vm.layers.push(move layer)
+    id
+}
+
+pub fn Vm.alloc_obj(mut vm: Vm, move layers: Vec<u64>, top_self: Option<u64>) -> u64 {
+    let n: u64 = layers.len()
+    let layer_envs: Vec<Option<u64>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        layer_envs.push(.None)
+    }
+    let id: u64 = vm.objects.len()
+    vm.objects.push(ObjData {
+        layers: move layers,
+        top_self,
+        layer_envs: move layer_envs,
+        cache: new_smap(vm.sip_key),
+        asserts_state: .Unchecked,
+    })
+    id
+}
+
+pub fn Vm.alloc_func(mut vm: Vm, move f: FuncData) -> u64 {
+    let id: u64 = vm.funcs.len()
+    vm.funcs.push(move f)
+    id
+}
+
+pub fn Vm.make_error(vm: Vm, kind: ErrorKind, span: Span, message: str) -> JsonnetError {
+    let (file, line, col, off) = vm.ast.resolve_span(span)
+    error_with_stack(kind, file, line, col, off, message, vm.call_stack.clone())
+}
+
+pub fn Vm.push_frame(mut vm: Vm, span: Span, context: str) {
+    let (file, line, col, _) = vm.ast.resolve_span(span)
+    vm.call_stack.push(StackFrame { file, line, col, context: context.clone() })
+}
+
+pub fn Vm.pop_frame(mut vm: Vm) {
+    if !vm.call_stack.is_empty() {
+        vm.call_stack.truncate(vm.call_stack.len() - 1)
+    }
+}
+
+pub fn Vm.tick(mut vm: Vm, span: Span) fails { JsonnetError } {
+    vm.steps += 1
+    if vm.steps > vm.limits.max_steps {
+        fail vm.make_error(
+            .StepLimitExceeded,
+            span,
+            "evaluation exceeded maximum step limit (${vm.limits.max_steps})",
+        )
+    }
+}
+
+pub fn Vm.enter_stack(mut vm: Vm, span: Span) fails { JsonnetError } {
+    vm.stack_depth += 1
+    if vm.stack_depth > vm.limits.max_stack {
+        fail vm.make_error(
+            .StackOverflow,
+            span,
+            "max stack frames exceeded (${vm.limits.max_stack})",
+        )
+    }
+}
+
+@inline
+pub fn Vm.leave_stack(mut vm: Vm) {
+    if vm.stack_depth > 0 {
+        vm.stack_depth -= 1
+    }
+}
+
+/// Build the root lexical environment for a file, binding `std` with `std.thisFile = filename`.
+pub fn Vm.make_file_env(mut vm: Vm, filename: str) -> u64 {
+    let ffields: std.SecureMap<str, FieldDef> = new_smap(vm.sip_key)
+    ffields.insert(
+        "thisFile",
+        FieldDef {
+            source: .Const(Val.Str(filename.clone())),
+            plus: false,
+            vis: .Hidden,
+            span: Span.none(),
+        },
+    )
+    let file_layer: u64 = vm.alloc_layer(LayerData.Fields {
+        env: 0,
+        outer_root: .None,
+        locals: [],
+        asserts: [],
+        field_order: ["thisFile"],
+        fields: move ffields,
+    })
+    let std_layers: Vec<u64> = vm.objects[vm.std_obj_id].layers.clone()
+    std_layers.push(file_layer)
+    let file_std_obj: u64 = vm.alloc_obj(move std_layers, .None)
+
+    let root_env: u64 = vm.alloc_env(.None)
+    let std_tid: u64 = vm.alloc_thunk(ThunkState.Evaluated(Val.Obj(file_std_obj)))
+    vm.envs[root_env].bindings.insert("std", std_tid)
+    root_env
+}
+
+/// Evaluate a file/snippet to an internal `Val`, applying TLAs if top-level is a function.
+pub fn Vm.eval_raw(mut vm: Vm, filename: str, src: str) -> Val fails { JsonnetError } {
+    vm.steps = 0
+    vm.stack_depth = 0
+    vm.call_stack.clear()
+    let root_expr: u64 = parse_into(mut vm.ast, src, filename, vm.limits.max_parse_depth)?
+    let root_env: u64 = vm.make_file_env(filename)
+    let val: Val = eval_expr(mut vm, root_expr, root_env, .None)?
+    if val is .Func(fid) {
+        let named: Vec<(str, u64)> = []
+        let keys: Vec<str> = vm.tla_vars.keys()
+        for k in move keys {
+            if vm.tla_vars.get_cloned_str(k) is .Some(tid) {
+                named.push((move k, tid))
+            }
+        }
+        return call_func_thunks(mut vm, fid, [], move named, false, Span.none())?
+    }
+    val
+}
+
+/// Evaluate an external code snippet (from `add_ext_code` / `add_tla_code`) in a clean file env.
+priv fn eval_code_snippet(mut vm: Vm, path: str, code: str) -> Val fails { JsonnetError } {
+    let expr_id: u64 = parse_into(mut vm.ast, code, path, vm.limits.max_parse_depth)?
+    let env_id: u64 = vm.make_file_env(path)
+    eval_expr(mut vm, expr_id, env_id, .None)?
+}
+
+/// Force a lazy thunk and memoize its result.
+pub fn force_thunk(mut vm: Vm, tid: u64) -> Val fails { JsonnetError } {
+    // Fast path: already evaluated
+    match vm.thunks[tid] {
+        .Evaluated(v) => return v.clone(),
+        .Evaluating => fail vm.make_error(.StackOverflow, Span.none(), "infinite recursion detected while evaluating thunk"),
+        _ => {},
+    }
+
+    let state: ThunkState = std.Vec.replace(mut vm.thunks, tid, ThunkState.Evaluating) catch {
+        NotFound { .. } => ThunkState.Evaluating
+    }
+    let res: Val = match move state {
+        .Pending { expr, env, ctx } => {
+            eval_expr(mut vm, expr, env, ctx) catch {
+                e => {
+                    vm.thunks[tid] = ThunkState.Pending { expr, env, ctx }
+                    fail e
+                }
+            }
+        },
+        .PendingCode { code, path } => {
+            eval_code_snippet(mut vm, path, code) catch {
+                e => {
+                    vm.thunks[tid] = ThunkState.PendingCode { code: move code, path: move path }
+                    fail e
+                }
+            }
+        },
+        .PendingApply1 { func, arg, span } => {
+            call_func_thunks(mut vm, func, [arg], [], false, span) catch {
+                e => {
+                    vm.thunks[tid] = ThunkState.PendingApply1 { func, arg, span }
+                    fail e
+                }
+            }
+        },
+        .PendingApply2 { func, arg0, arg1, span } => {
+            call_func_thunks(mut vm, func, [arg0, arg1], [], false, span) catch {
+                e => {
+                    vm.thunks[tid] = ThunkState.PendingApply2 { func, arg0, arg1, span }
+                    fail e
+                }
+            }
+        },
+        .Evaluating => fail vm.make_error(.StackOverflow, Span.none(), "infinite recursion detected while evaluating thunk"),
+        .Evaluated(v) => move v,
+    }
+    vm.thunks[tid] = ThunkState.Evaluated(res.clone())
+    res
+}
+
+/// Look up a lexical variable `name` up the `env` chain.
+priv fn lookup_env(vm: Vm, env_id: u64, name: str) -> Option<u64> {
+    let cur: Option<u64> = .Some(env_id)
+    while cur is .Some(eid) {
+        if vm.envs[eid].bindings.get_cloned_str(name) is .Some(tid) {
+            return .Some(tid)
+        }
+        cur = vm.envs[eid].parent
+    }
+    .None
+}
+
+/// Evaluate an AST expression in `(env_id, ctx)`.
+pub fn eval_expr(mut vm: Vm, expr_id: u64, env_id: u64, ctx: Option<ObjCtx>) -> Val fails { JsonnetError } {
+    let span: Span = vm.ast.spans[expr_id]
+    vm.tick(span)?
+    vm.enter_stack(span)?
+    let res: Val = eval_expr_inner(mut vm, expr_id, env_id, ctx, span) catch {
+        e => {
+            vm.leave_stack()
+            fail e
+        }
+    }
+    vm.leave_stack()
+    res
+}
+
+priv fn eval_expr_inner(
+    mut vm: Vm,
+    expr_id: u64,
+    env_id: u64,
+    ctx: Option<ObjCtx>,
+    span: Span,
+) -> Val fails { JsonnetError } {
+    let expr: Expr = vm.ast.exprs[expr_id].clone()
+    match move expr {
+        .Null => Val.Null,
+        .Bool(b) => Val.Bool(b),
+        .Num(n) => Val.Num(n),
+        .Str(s) => Val.Str(move s),
+        .SelfRef => {
+            let .Some(c) = ctx else {
+                fail vm.make_error(.RuntimeError, span, "cannot use 'self' outside of an object")
+            }
+            Val.Obj(c.self_obj)
+        },
+        .SuperRef => {
+            let .Some(c) = ctx else {
+                fail vm.make_error(.RuntimeError, span, "cannot use 'super' outside of an object")
+            }
+            if c.super_idx == 0 {
+                fail vm.make_error(.RuntimeError, span, "attempt to use 'super' when there is no super class")
+            }
+            let sup_id: u64 = obj_super_projection(mut vm, c.self_obj, c.super_idx)
+            Val.Obj(sup_id)
+        },
+        .Dollar => {
+            let .Some(c) = ctx else {
+                fail vm.make_error(.RuntimeError, span, "cannot use '$' outside of an object")
+            }
+            Val.Obj(c.root_obj)
+        },
+        .Var(name) => {
+            let .Some(tid) = lookup_env(vm, env_id, name) else {
+                fail vm.make_error(.UndefinedVar, span, "undefined variable: $name")
+            }
+            force_thunk(mut vm, tid)?
+        },
+        .Arr(elems) => {
+            if elems.len() > vm.limits.max_collection_len {
+                fail vm.make_error(.RuntimeError, span, "array exceeds max_collection_len")
+            }
+            let thunks: Vec<u64> = Vec.with_capacity(elems.len())
+            for eid in elems {
+                let tid: u64 = vm.alloc_thunk(ThunkState.Pending { expr: eid, env: env_id, ctx })
+                thunks.push(tid)
+            }
+            Val.Arr(vm.alloc_arr(move thunks))
+        },
+        .ArrComp { body, specs } => {
+            let out_thunks: Vec<u64> = []
+            eval_arr_comp(mut vm, body, specs.view_of(), 0, env_id, ctx, mut out_thunks, span)?
+            Val.Arr(vm.alloc_arr(move out_thunks))
+        },
+        .Obj { members } => eval_obj_literal(mut vm, move members, env_id, ctx, span)?,
+        .ObjComp { locals, key, plus, vis, value, specs, field_span } => {
+            eval_obj_comp(mut vm, move locals, key, plus, vis, value, move specs, field_span, env_id, ctx, span)?
+        },
+        .FieldAccess { target, field } => {
+            let tv: Val = eval_expr(mut vm, target, env_id, ctx)?
+            match tv {
+                .Obj(oid) => obj_get_field(mut vm, oid, field, span)?,
+                other => fail vm.make_error(.TypeError, span, "cannot index ${other.type_name()} with field '$field'"),
+            }
+        },
+        .Index { target, index } => {
+            let tv: Val = eval_expr(mut vm, target, env_id, ctx)?
+            let iv: Val = eval_expr(mut vm, index, env_id, ctx)?
+            eval_index(mut vm, tv, iv, span)?
+        },
+        .SuperField { field } => {
+            let .Some(c) = ctx else {
+                fail vm.make_error(.RuntimeError, span, "cannot use 'super' outside of an object")
+            }
+            if c.super_idx == 0 {
+                fail vm.make_error(.RuntimeError, span, "attempt to use 'super' when there is no super class")
+            }
+            obj_get_field_at(mut vm, c.self_obj, c.super_idx, field, span)?
+        },
+        .SuperIndex { index } => {
+            let .Some(c) = ctx else {
+                fail vm.make_error(.RuntimeError, span, "cannot use 'super' outside of an object")
+            }
+            if c.super_idx == 0 {
+                fail vm.make_error(.RuntimeError, span, "attempt to use 'super' when there is no super class")
+            }
+            let iv: Val = eval_expr(mut vm, index, env_id, ctx)?
+            let .Str(field) = iv else {
+                fail vm.make_error(.TypeError, span, "super index must be a string, got ${iv.type_name()}")
+            }
+            obj_get_field_at(mut vm, c.self_obj, c.super_idx, field, span)?
+        },
+        .InSuper { key } => {
+            let .Some(c) = ctx else {
+                fail vm.make_error(.RuntimeError, span, "cannot use 'super' outside of an object")
+            }
+            let kv: Val = eval_expr(mut vm, key, env_id, ctx)?
+            let .Str(field) = kv else {
+                fail vm.make_error(.TypeError, span, "left operand of 'in super' must be a string, got ${kv.type_name()}")
+            }
+            if c.super_idx == 0 {
+                return Val.Bool(false)
+            }
+            let obj_layers: Vec<u64> = vm.objects[c.self_obj].layers.clone()
+            let found: bool = find_field_layer(vm.layers.view_of(), obj_layers.view_of(), c.super_idx, field).is_some()
+            Val.Bool(found)
+        },
+        .Slice { target, start, end, step } => {
+            let tv: Val = eval_expr(mut vm, target, env_id, ctx)?
+            let sv: Option<Val> = match start {
+                .Some(e) => .Some(eval_expr(mut vm, e, env_id, ctx)?),
+                .None => .None,
+            }
+            let ev: Option<Val> = match end {
+                .Some(e) => .Some(eval_expr(mut vm, e, env_id, ctx)?),
+                .None => .None,
+            }
+            let stv: Option<Val> = match step {
+                .Some(e) => .Some(eval_expr(mut vm, e, env_id, ctx)?),
+                .None => .None,
+            }
+            eval_slice(mut vm, tv, sv, ev, stv, span)?
+        },
+        .Apply { target, args, tailstrict } => {
+            let fv: Val = eval_expr(mut vm, target, env_id, ctx)?
+            let .Func(fid) = fv else {
+                fail vm.make_error(.TypeError, span, "cannot call value of type ${fv.type_name()}")
+            }
+            let pos_thunks: Vec<u64> = []
+            let named_thunks: Vec<(str, u64)> = []
+            for a in move args {
+                let tid: u64 = if tailstrict {
+                    let av: Val = eval_expr(mut vm, a.expr, env_id, ctx)?
+                    vm.alloc_thunk(ThunkState.Evaluated(move av))
+                } else {
+                    vm.alloc_thunk(ThunkState.Pending { expr: a.expr, env: env_id, ctx })
+                }
+                match move a.name {
+                    .None => pos_thunks.push(tid),
+                    .Some(aname) => named_thunks.push((move aname, tid)),
+                }
+            }
+            call_func_thunks(mut vm, fid, move pos_thunks, move named_thunks, tailstrict, span)?
+        },
+        .Unary { op, expr: inner } => {
+            let v: Val = eval_expr(mut vm, inner, env_id, ctx)?
+            eval_unary(vm, op, v, span)?
+        },
+        .Binary { op, lhs, rhs } => eval_binary(mut vm, op, lhs, rhs, env_id, ctx, span)?,
+        .ObjExtend { lhs, rhs } => {
+            let lv: Val = eval_expr(mut vm, lhs, env_id, ctx)?
+            let rv: Val = eval_expr(mut vm, rhs, env_id, ctx)?
+            eval_add(mut vm, lv, rv, span)?
+        },
+        .If { cond, then_branch, else_branch } => {
+            let cv: Val = eval_expr(mut vm, cond, env_id, ctx)?
+            let .Bool(b) = cv else {
+                fail vm.make_error(.TypeError, span, "if condition must be boolean, got ${cv.type_name()}")
+            }
+            if b {
+                eval_expr(mut vm, then_branch, env_id, ctx)?
+            } else {
+                match else_branch {
+                    .Some(eb) => eval_expr(mut vm, eb, env_id, ctx)?,
+                    .None => Val.Null,
+                }
+            }
+        },
+        .Local { binds, body } => {
+            let new_env: u64 = vm.alloc_env(.Some(env_id))
+            for b in move binds {
+                let tid: u64 = vm.alloc_thunk(ThunkState.Pending { expr: b.expr, env: new_env, ctx })
+                vm.envs[new_env].bindings.insert(move b.name, tid)
+            }
+            eval_expr(mut vm, body, new_env, ctx)?
+        },
+        .Func { params, body } => {
+            let fid: u64 = vm.alloc_func(FuncData.Closure {
+                params: move params,
+                body,
+                env: env_id,
+                ctx,
+                span,
+            })
+            Val.Func(fid)
+        },
+        .Assert { cond, msg, body } => {
+            let cv: Val = eval_expr(mut vm, cond, env_id, ctx)?
+            let .Bool(ok) = cv else {
+                fail vm.make_error(.TypeError, span, "assert condition must be boolean, got ${cv.type_name()}")
+            }
+            if !ok {
+                let text: str = match msg {
+                    .Some(me) => {
+                        let mv: Val = eval_expr(mut vm, me, env_id, ctx)?
+                        val_to_string(mut vm, mv, span)?
+                    },
+                    .None => "Assertion failed",
+                }
+                fail vm.make_error(.AssertFailed, span, "assert failed: $text")
+            }
+            eval_expr(mut vm, body, env_id, ctx)?
+        },
+        .Error(inner) => {
+            let v: Val = eval_expr(mut vm, inner, env_id, ctx)?
+            let msg: str = val_to_string(mut vm, v, span)?
+            fail vm.make_error(.UserError, span, msg)
+        },
+        .Import(path) => eval_import(mut vm, path, span)?,
+        .ImportStr(path) => eval_import_str(mut vm, path, span)?,
+        .ImportBin(path) => eval_import_bin(mut vm, path, span)?,
+    }
+}
+
+// --- Comprehensions ---
+
+priv fn eval_arr_comp(
+    mut vm: Vm,
+    body: u64,
+    specs: [CompSpec],
+    spec_idx: u64,
+    env_id: u64,
+    ctx: Option<ObjCtx>,
+    mut out: Vec<u64>,
+    span: Span,
+) fails { JsonnetError } {
+    if spec_idx >= specs.len {
+        if out.len() >= vm.limits.max_collection_len {
+            fail vm.make_error(.RuntimeError, span, "array comprehension exceeds max_collection_len")
+        }
+        let tid: u64 = vm.alloc_thunk(ThunkState.Pending { expr: body, env: env_id, ctx })
+        out.push(tid)
+        return
+    }
+    match specs[spec_idx] {
+        .For { var, iter, span: fsp } => {
+            let iv: Val = eval_expr(mut vm, iter, env_id, ctx)?
+            let .Arr(aid) = iv else {
+                fail vm.make_error(.TypeError, fsp, "comprehension 'for' expects array, got ${iv.type_name()}")
+            }
+            let elem_thunks: Vec<u64> = vm.arrays[aid].clone()
+            for etid in elem_thunks {
+                let next_env: u64 = vm.alloc_env(.Some(env_id))
+                vm.envs[next_env].bindings.insert(var.clone(), etid)
+                eval_arr_comp(mut vm, body, specs, spec_idx + 1, next_env, ctx, mut out, span)?
+            }
+        },
+        .If { cond, span: isp } => {
+            let cv: Val = eval_expr(mut vm, cond, env_id, ctx)?
+            let .Bool(ok) = cv else {
+                fail vm.make_error(.TypeError, isp, "comprehension 'if' expects boolean, got ${cv.type_name()}")
+            }
+            if ok {
+                eval_arr_comp(mut vm, body, specs, spec_idx + 1, env_id, ctx, mut out, span)?
+            }
+        },
+    }
+}
+
+priv fn eval_obj_comp(
+    mut vm: Vm,
+    move locals: Vec<LocalBind>,
+    key_expr: u64,
+    plus: bool,
+    vis: Visibility,
+    value_expr: u64,
+    move specs: Vec<CompSpec>,
+    field_span: Span,
+    env_id: u64,
+    ctx: Option<ObjCtx>,
+    span: Span,
+) -> Val fails { JsonnetError } {
+    // Wrap value_expr with comprehension-level locals so each iteration's field sees both
+    // the iteration variables and the new comprehension object's `self`/`super`/`$`.
+    let effective_val_expr: u64 = if locals.is_empty() {
+        value_expr
+    } else {
+        vm.ast.push(Expr.Local { binds: move locals, body: value_expr }, field_span)
+    }
+
+    let field_order: Vec<str> = []
+    let fields: std.SecureMap<str, FieldDef> = new_smap(vm.sip_key)
+    eval_obj_comp_step(
+        mut vm,
+        key_expr,
+        plus,
+        vis,
+        effective_val_expr,
+        specs.view_of(),
+        0,
+        env_id,
+        ctx,
+        mut field_order,
+        mut fields,
+        field_span,
+    )?
+
+    let outer_root: Option<u64> = match ctx {
+        .Some(c) => .Some(c.root_obj),
+        .None => .None,
+    }
+    let lid: u64 = vm.alloc_layer(LayerData.Fields {
+        env: env_id,
+        outer_root,
+        locals: [],
+        asserts: [],
+        field_order: move field_order,
+        fields: move fields,
+    })
+    let oid: u64 = vm.alloc_obj([lid], .None)
+    Val.Obj(oid)
+}
+
+priv fn eval_obj_comp_step(
+    mut vm: Vm,
+    key_expr: u64,
+    plus: bool,
+    vis: Visibility,
+    value_expr: u64,
+    specs: [CompSpec],
+    spec_idx: u64,
+    env_id: u64,
+    ctx: Option<ObjCtx>,
+    mut field_order: Vec<str>,
+    mut fields: std.SecureMap<str, FieldDef>,
+    field_span: Span,
+) fails { JsonnetError } {
+    if spec_idx >= specs.len {
+        let kv: Val = eval_expr(mut vm, key_expr, env_id, ctx)?
+        if kv is .Null {
+            return
+        }
+        let .Str(kname_v) = kv else {
+            fail vm.make_error(.TypeError, field_span, "object comprehension field name must be string or null, got ${kv.type_name()}")
+        }
+        let kname: str = kname_v.clone()
+        if fields.contains_str(kname) {
+            fail vm.make_error(.RuntimeError, field_span, "duplicate field name: \"$kname\"")
+        }
+        if field_order.len() >= vm.limits.max_collection_len {
+            fail vm.make_error(.RuntimeError, field_span, "object comprehension exceeds max_collection_len")
+        }
+        field_order.push(kname.clone())
+        fields.insert(
+            move kname,
+            FieldDef {
+                source: .Ast { expr: value_expr, env_override: .Some(env_id) },
+                plus,
+                vis,
+                span: field_span,
+            },
+        )
+        return
+    }
+    match specs[spec_idx] {
+        .For { var, iter, span: fsp } => {
+            let iv: Val = eval_expr(mut vm, iter, env_id, ctx)?
+            let .Arr(aid) = iv else {
+                fail vm.make_error(.TypeError, fsp, "comprehension 'for' expects array, got ${iv.type_name()}")
+            }
+            let elem_thunks: Vec<u64> = vm.arrays[aid].clone()
+            for etid in elem_thunks {
+                let next_env: u64 = vm.alloc_env(.Some(env_id))
+                vm.envs[next_env].bindings.insert(var.clone(), etid)
+                eval_obj_comp_step(
+                    mut vm,
+                    key_expr,
+                    plus,
+                    vis,
+                    value_expr,
+                    specs,
+                    spec_idx + 1,
+                    next_env,
+                    ctx,
+                    mut field_order,
+                    mut fields,
+                    field_span,
+                )?
+            }
+        },
+        .If { cond, span: isp } => {
+            let cv: Val = eval_expr(mut vm, cond, env_id, ctx)?
+            let .Bool(ok) = cv else {
+                fail vm.make_error(.TypeError, isp, "comprehension 'if' expects boolean, got ${cv.type_name()}")
+            }
+            if ok {
+                eval_obj_comp_step(
+                    mut vm,
+                    key_expr,
+                    plus,
+                    vis,
+                    value_expr,
+                    specs,
+                    spec_idx + 1,
+                    env_id,
+                    ctx,
+                    mut field_order,
+                    mut fields,
+                    field_span,
+                )?
+            }
+        },
+    }
+}
+
+// --- Object literal, inheritance, assertions, and field evaluation ---
+
+priv fn eval_obj_literal(
+    mut vm: Vm,
+    move members: Vec<ObjMember>,
+    env_id: u64,
+    ctx: Option<ObjCtx>,
+    span: Span,
+) -> Val fails { JsonnetError } {
+    let locals: Vec<LocalBind> = []
+    let asserts: Vec<ObjAssert> = []
+    let field_order: Vec<str> = []
+    let fields: std.SecureMap<str, FieldDef> = new_smap(vm.sip_key)
+
+    for m in move members {
+        match move m {
+            .Local(lb) => locals.push(move lb),
+            .Assert { cond, msg, span: asp } => asserts.push(ObjAssert { cond, msg, span: asp }),
+            .Field { name, plus, vis, expr, span: fsp } => {
+                let key_opt: Option<str> = match move name {
+                    .Fixed(k) => .Some(move k),
+                    .Expr(ke) => {
+                        let kv: Val = eval_expr(mut vm, ke, env_id, ctx)?
+                        match move kv {
+                            .Null => .None,
+                            .Str(s) => .Some(move s),
+                            other => fail vm.make_error(.TypeError, fsp, "computed field name must be string or null, got ${other.type_name()}"),
+                        }
+                    },
+                }
+                if key_opt is .Some(kname) {
+                    if fields.contains_str(kname) {
+                        fail vm.make_error(.RuntimeError, fsp, "duplicate field name: \"$kname\"")
+                    }
+                    if field_order.len() >= vm.limits.max_collection_len {
+                        fail vm.make_error(.RuntimeError, span, "object exceeds max_collection_len")
+                    }
+                    field_order.push(kname.clone())
+                    fields.insert(
+                        move kname,
+                        FieldDef {
+                            source: .Ast { expr, env_override: .None },
+                            plus,
+                            vis,
+                            span: fsp,
+                        },
+                    )
+                }
+            },
+        }
+    }
+
+    let outer_root: Option<u64> = match ctx {
+        .Some(c) => .Some(c.root_obj),
+        .None => .None,
+    }
+    let lid: u64 = vm.alloc_layer(LayerData.Fields {
+        env: env_id,
+        outer_root,
+        locals: move locals,
+        asserts: move asserts,
+        field_order: move field_order,
+        fields: move fields,
+    })
+    let oid: u64 = vm.alloc_obj([lid], .None)
+    Val.Obj(oid)
+}
+
+/// Concatenate two object inheritance chains (`lhs + rhs`) into a fresh object instance.
+pub fn obj_extend(mut vm: Vm, lhs_id: u64, rhs_id: u64) -> u64 {
+    let left_layers: Vec<u64> = vm.objects[lhs_id].layers.clone()
+    let right_layers: Vec<u64> = vm.objects[rhs_id].layers.clone()
+    let merged: Vec<u64> = Vec.with_capacity(left_layers.len() + right_layers.len())
+    for lid in left_layers {
+        merged.push(lid)
+    }
+    for lid in right_layers {
+        merged.push(lid)
+    }
+    vm.alloc_obj(move merged, .None)
+}
+
+/// Create a standalone `super` projection object representing `self_obj.layers[0..super_idx]`
+/// while preserving `top_self = self_obj` for dynamic dispatch of `self`.
+pub fn obj_super_projection(mut vm: Vm, self_obj: u64, super_idx: u64) -> u64 {
+    let actual_self: u64 = match vm.objects[self_obj].top_self {
+        .Some(s) => s,
+        .None => self_obj,
+    }
+    let sub_layers: Vec<u64> = Vec.with_capacity(super_idx)
+    for i in 0..super_idx {
+        sub_layers.push(vm.objects[self_obj].layers[i])
+    }
+    vm.alloc_obj(move sub_layers, .Some(actual_self))
+}
+
+/// Get or lazily initialize the object-local environment for `layer_pos` on `self_obj`.
+priv fn get_or_init_layer_env(mut vm: Vm, self_obj: u64, layer_pos: u64) -> (u64, ObjCtx) {
+    let lid: u64 = vm.objects[self_obj].layers[layer_pos]
+    let base_env: u64 = 0
+    let outer_root: Option<u64> = .None
+    let has_locals: bool = false
+    let locals_copy: Vec<LocalBind> = []
+
+    match vm.layers[lid] {
+        .Fields { env, outer_root: oroot, locals, .. } => {
+            base_env = env
+            outer_root = oroot
+            if !locals.is_empty() {
+                has_locals = true
+                locals_copy = locals.clone()
+            }
+        },
+        .OmitKey { .. } => {},
+    }
+
+    let root_obj: u64 = match outer_root {
+        .Some(r) => r,
+        .None => self_obj,
+    }
+    let octx: ObjCtx = ObjCtx { self_obj, super_idx: layer_pos, root_obj }
+
+    if !has_locals {
+        return (base_env, octx)
+    }
+
+    if vm.objects[self_obj].layer_envs[layer_pos] is .Some(cached_env) {
+        return (cached_env, octx)
+    }
+
+    let lenv: u64 = vm.alloc_env(.Some(base_env))
+    vm.objects[self_obj].layer_envs[layer_pos] = .Some(lenv)
+    for lb in move locals_copy {
+        let tid: u64 = vm.alloc_thunk(ThunkState.Pending {
+            expr: lb.expr,
+            env: lenv,
+            ctx: .Some(octx),
+        })
+        vm.envs[lenv].bindings.insert(move lb.name, tid)
+    }
+    (lenv, octx)
+}
+
+/// Run all object-level assertions on `obj_id` (at most once per instance; re-entrancy safe).
+pub fn run_obj_assertions(mut vm: Vm, obj_id: u64) fails { JsonnetError } {
+    let target_obj: u64 = match vm.objects[obj_id].top_self {
+        .Some(s) => s,
+        .None => obj_id,
+    }
+    let st: AssertsState = vm.objects[target_obj].asserts_state
+    if (st is .Checked) || (st is .Checking) {
+        return
+    }
+    vm.objects[target_obj].asserts_state = .Checking
+    let layer_count: u64 = vm.objects[target_obj].layers.len()
+
+    for lpos in 0..layer_count {
+        let lid: u64 = vm.objects[target_obj].layers[lpos]
+        let asserts_copy: Vec<ObjAssert> = match vm.layers[lid] {
+            .Fields { asserts, .. } => {
+                if asserts.is_empty() { [] } else { asserts.clone() }
+            },
+            .OmitKey { .. } => [],
+        }
+        if asserts_copy.is_empty() {
+            continue
+        }
+        let (lenv, octx) = get_or_init_layer_env(mut vm, target_obj, lpos)
+        for a in asserts_copy {
+            let cv: Val = eval_expr(mut vm, a.cond, lenv, .Some(octx)) catch {
+                e => {
+                    vm.objects[target_obj].asserts_state = .Unchecked
+                    fail e
+                }
+            }
+            let .Bool(ok) = cv else {
+                vm.objects[target_obj].asserts_state = .Unchecked
+                fail vm.make_error(.TypeError, a.span, "object assert condition must be boolean, got ${cv.type_name()}")
+            }
+            if !ok {
+                let text: str = match a.msg {
+                    .Some(me) => {
+                        let mv: Val = eval_expr(mut vm, me, lenv, .Some(octx)) catch {
+                            e => {
+                                vm.objects[target_obj].asserts_state = .Unchecked
+                                fail e
+                            }
+                        }
+                        val_to_string(mut vm, mv, a.span) catch {
+                            e => {
+                                vm.objects[target_obj].asserts_state = .Unchecked
+                                fail e
+                            }
+                        }
+                    },
+                    .None => "Assertion failed",
+                }
+                vm.objects[target_obj].asserts_state = .Unchecked
+                fail vm.make_error(.AssertFailed, a.span, "assert failed: $text")
+            }
+        }
+    }
+    vm.objects[target_obj].asserts_state = .Checked
+}
+
+/// Evaluate `field` on `obj_id`, running object assertions and memoizing the result on `obj_id`.
+pub fn obj_get_field(mut vm: Vm, obj_id: u64, field: str, span: Span) -> Val fails { JsonnetError } {
+    // Check memoization cache on this object instance
+    if vm.objects[obj_id].cache.get_cloned_str(field) is .Some(entry) {
+        match move entry {
+            .Evaluated(v) => {
+                run_obj_assertions(mut vm, obj_id)?
+                return v
+            },
+            .Evaluating => fail vm.make_error(.StackOverflow, span, "infinite recursion accessing field '$field'"),
+        }
+    }
+
+    let self_obj: u64 = match vm.objects[obj_id].top_self {
+        .Some(s) => s,
+        .None => obj_id,
+    }
+    let layer_count: u64 = vm.objects[obj_id].layers.len()
+
+    // Ensure field exists before running assertions so unknown field gives NoSuchField
+    let obj_layers: Vec<u64> = vm.objects[obj_id].layers.clone()
+    let found_pos_opt: Option<u64> = find_field_layer(vm.layers.view_of(), obj_layers.view_of(), layer_count, field)
+    if found_pos_opt.is_none() {
+        fail vm.make_error(.NoSuchField, span, "field does not exist: $field")
+    }
+
+    run_obj_assertions(mut vm, self_obj)?
+
+    vm.objects[obj_id].cache.insert(field.clone(), FieldCacheEntry.Evaluating)
+    vm.push_frame(span, "object <$field>")
+    let val: Val = obj_get_field_at(mut vm, self_obj, layer_count, field, span) catch {
+        e => {
+            vm.pop_frame()
+            let _ = vm.objects[obj_id].cache.remove(field)
+            fail e
+        }
+    }
+    vm.pop_frame()
+    vm.objects[obj_id].cache.insert(field.clone(), FieldCacheEntry.Evaluated(val.clone()))
+    val
+}
+
+/// Evaluate `field` searching `self_obj.layers[0..max_excl]` (handles `super` and `+:` deep merge).
+pub fn obj_get_field_at(
+    mut vm: Vm,
+    self_obj: u64,
+    max_excl: u64,
+    field: str,
+    span: Span,
+) -> Val fails { JsonnetError } {
+    let obj_layers: Vec<u64> = vm.objects[self_obj].layers.clone()
+    let .Some(layer_pos) = find_field_layer(vm.layers.view_of(), obj_layers.view_of(), max_excl, field) else {
+        fail vm.make_error(.NoSuchField, span, "field does not exist: $field")
+    }
+    let lid: u64 = obj_layers[layer_pos]
+
+    // Extract field definition without holding a borrow on vm
+    let fdef: FieldDef = match vm.layers[lid] {
+        .Fields { fields, .. } => {
+            let .Some(d) = fields.get_cloned_str(field) else {
+                fail vm.make_error(.NoSuchField, span, "field does not exist: $field")
+            }
+            move d
+        },
+        .OmitKey { .. } => fail vm.make_error(.NoSuchField, span, "field does not exist: $field"),
+    }
+
+    let own_val: Val = match move fdef.source {
+        .Const(v) => move v,
+        .Thunk(tid) => force_thunk(mut vm, tid)?,
+        .Ast { expr, env_override } => {
+            let (lenv, octx) = get_or_init_layer_env(mut vm, self_obj, layer_pos)
+            let eval_env: u64 = match env_override {
+                .Some(oe) => oe,
+                .None => lenv,
+            }
+            eval_expr(mut vm, expr, eval_env, .Some(octx))?
+        },
+    }
+
+    if fdef.plus && layer_pos > 0 {
+        let has_super: bool = find_field_layer(vm.layers.view_of(), obj_layers.view_of(), layer_pos, field).is_some()
+        if has_super {
+            let sup_val: Val = obj_get_field_at(mut vm, self_obj, layer_pos, field, fdef.span)?
+            return eval_add(mut vm, sup_val, own_val, fdef.span)?
+        }
+    }
+    own_val
+}
+
+/// Check whether `obj_id` has `field` (optionally including hidden fields).
+pub fn obj_has_field(vm: Vm, obj_id: u64, field: str, include_hidden: bool) -> bool {
+    let obj_layers: Vec<u64> = vm.objects[obj_id].layers.clone()
+    match resolve_field_visibility(vm.layers.view_of(), obj_layers.view_of(), obj_layers.len(), field) {
+        .None => false,
+        .Some(is_vis) => include_hidden || is_vis,
+    }
+}
+
+/// Return sorted field names of `obj_id` (visible only, or including hidden).
+pub fn obj_field_names(vm: Vm, obj_id: u64, include_hidden: bool) -> Vec<str> {
+    let obj_layers: Vec<u64> = vm.objects[obj_id].layers.clone()
+    collect_object_fields(vm.layers.view_of(), obj_layers.view_of(), include_hidden, vm.sip_key)
+}
+
+// --- Indexing, slicing, operators, and calls ---
+
+priv fn eval_index(mut vm: Vm, target: Val, index: Val, span: Span) -> Val fails { JsonnetError } {
+    match (target, index) {
+        (.Obj(oid), .Str(field)) => obj_get_field(mut vm, oid, field, span)?,
+        (.Arr(aid), .Num(n)) => {
+            if n < 0.0 || n.trunc() != n {
+                fail vm.make_error(.IndexOutOfBounds, span, "array index must be non-negative integer, got ${format_jsonnet_num(n)}")
+            }
+            let idx: u64 = n.to_u64()
+            let alen: u64 = vm.arrays[aid].len()
+            if idx >= alen {
+                fail vm.make_error(.IndexOutOfBounds, span, "array index $idx out of bounds (len $alen)")
+            }
+            let tid: u64 = vm.arrays[aid][idx]
+            force_thunk(mut vm, tid)?
+        },
+        (.Str(s), .Num(n)) => {
+            if n < 0.0 || n.trunc() != n {
+                fail vm.make_error(.IndexOutOfBounds, span, "string index must be non-negative integer, got ${format_jsonnet_num(n)}")
+            }
+            let want: u64 = n.to_u64()
+            let ci: u64 = 0
+            for ch: u32 in s.chars() {
+                if ci == want {
+                    return Val.Str(std.text.from_scalar(ch))
+                }
+                ci += 1
+            }
+            fail vm.make_error(.IndexOutOfBounds, span, "string index $want out of bounds (len $ci)")
+        },
+        (t, idx) => fail vm.make_error(.TypeError, span, "cannot index ${t.type_name()} with ${idx.type_name()}"),
+    }
+}
+
+priv fn expect_opt_slice_int(vm: Vm, v: Option<Val>, span: Span, label: str) -> Option<i64> fails { JsonnetError } {
+    match v {
+        .None => .None,
+        .Some(.Null) => .None,
+        .Some(.Num(n)) => {
+            if n.trunc() != n {
+                fail vm.make_error(.TypeError, span, "slice $label must be an integer")
+            }
+            .Some(n.to_i64())
+        },
+        .Some(other) => fail vm.make_error(.TypeError, span, "slice $label must be number or null, got ${other.type_name()}"),
+    }
+}
+
+/// Evaluate `target[start:end:step]` and `std.slice(indexable, index, end, step)`.
+pub fn eval_slice(
+    mut vm: Vm,
+    target: Val,
+    start: Option<Val>,
+    end: Option<Val>,
+    step: Option<Val>,
+    span: Span,
+) -> Val fails { JsonnetError } {
+    let start_i: Option<i64> = expect_opt_slice_int(vm, start, span, "start")?
+    let end_i: Option<i64> = expect_opt_slice_int(vm, end, span, "end")?
+    let step_i: Option<i64> = expect_opt_slice_int(vm, step, span, "step")?
+    let st: i64 = step_i ?? 1i64
+    if st <= 0i64 {
+        fail vm.make_error(.RuntimeError, span, "slice step must be positive, got $st")
+    }
+    let st_u: u64 = st.to_u64()
+
+    match target {
+        .Arr(aid) => {
+            let src_thunks: Vec<u64> = vm.arrays[aid].clone()
+            let len_i: i64 = src_thunks.len().to_i64()
+            let s_raw: i64 = start_i ?? 0i64
+            let e_raw: i64 = end_i ?? len_i
+            let s_adj: i64 = if s_raw < 0i64 { len_i + s_raw } else { s_raw }
+            let e_adj: i64 = if e_raw < 0i64 { len_i + e_raw } else { e_raw }
+            let s_clamped: u64 = std.num.clamp(s_adj, 0i64, len_i).to_u64()
+            let e_clamped: u64 = std.num.clamp(e_adj, 0i64, len_i).to_u64()
+            let out: Vec<u64> = []
+            let i: u64 = s_clamped
+            while i < e_clamped {
+                out.push(src_thunks[i])
+                i += st_u
+            }
+            Val.Arr(vm.alloc_arr(move out))
+        },
+        .Str(s) => {
+            let chars: Vec<u32> = []
+            for ch: u32 in s.chars() {
+                chars.push(ch)
+            }
+            let len_i: i64 = chars.len().to_i64()
+            let s_raw: i64 = start_i ?? 0i64
+            let e_raw: i64 = end_i ?? len_i
+            let s_adj: i64 = if s_raw < 0i64 { len_i + s_raw } else { s_raw }
+            let e_adj: i64 = if e_raw < 0i64 { len_i + e_raw } else { e_raw }
+            let s_clamped: u64 = std.num.clamp(s_adj, 0i64, len_i).to_u64()
+            let e_clamped: u64 = std.num.clamp(e_adj, 0i64, len_i).to_u64()
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let i: u64 = s_clamped
+            while i < e_clamped {
+                push_utf8_scalar(mut buf, chars[i])
+                i += st_u
+            }
+            let out_s: str = std.text.from_utf8_lossy(buf.view_of())
+            Val.Str(move out_s)
+        },
+        other => fail vm.make_error(.TypeError, span, "cannot slice value of type ${other.type_name()}"),
+    }
+}
+
+priv fn truncate_for_bitwise(vm: Vm, n: f64, span: Span) -> i64 fails { JsonnetError } {
+    if !n.is_finite() {
+        fail vm.make_error(.InvalidNumber, span, "bitwise operand must be finite")
+    }
+    // Jsonnet bitwise ops operate on signed 64-bit integers truncated from f64
+    let lo: f64 = -9223372036854775808.0
+    let hi: f64 = 9223372036854775808.0
+    if n < lo || n >= hi {
+        fail vm.make_error(.InvalidNumber, span, "number out of i64 range for bitwise operation")
+    }
+    n.trunc().to_i64()
+}
+
+priv fn eval_unary(vm: Vm, op: UnOp, v: Val, span: Span) -> Val fails { JsonnetError } {
+    match (op, v) {
+        (.Plus, .Num(n)) => Val.Num(n),
+        (.Minus, .Num(n)) => Val.Num(-n),
+        (.Not, .Bool(b)) => Val.Bool(!b),
+        (.BitNot, .Num(n)) => {
+            let i: i64 = truncate_for_bitwise(vm, n, span)?
+            Val.Num((~i).to_f64())
+        },
+        (_, other) => fail vm.make_error(.TypeError, span, "unary operator does not operate on type ${other.type_name()}"),
+    }
+}
+
+priv fn eval_binary(
+    mut vm: Vm,
+    op: BinOp,
+    lhs_e: u64,
+    rhs_e: u64,
+    env_id: u64,
+    ctx: Option<ObjCtx>,
+    span: Span,
+) -> Val fails { JsonnetError } {
+    let lv: Val = eval_expr(mut vm, lhs_e, env_id, ctx)?
+    // Short-circuit logical operators
+    if op is .Or {
+        let .Bool(lb) = lv else {
+            fail vm.make_error(.TypeError, span, "left operand of '||' must be boolean, got ${lv.type_name()}")
+        }
+        if lb {
+            return Val.Bool(true)
+        }
+        let rv: Val = eval_expr(mut vm, rhs_e, env_id, ctx)?
+        let .Bool(rb) = rv else {
+            fail vm.make_error(.TypeError, span, "right operand of '||' must be boolean, got ${rv.type_name()}")
+        }
+        return Val.Bool(rb)
+    }
+    if op is .And {
+        let .Bool(lb) = lv else {
+            fail vm.make_error(.TypeError, span, "left operand of '&&' must be boolean, got ${lv.type_name()}")
+        }
+        if !lb {
+            return Val.Bool(false)
+        }
+        let rv: Val = eval_expr(mut vm, rhs_e, env_id, ctx)?
+        let .Bool(rb) = rv else {
+            fail vm.make_error(.TypeError, span, "right operand of '&&' must be boolean, got ${rv.type_name()}")
+        }
+        return Val.Bool(rb)
+    }
+
+    let rv: Val = eval_expr(mut vm, rhs_e, env_id, ctx)?
+    match op {
+        .Add => eval_add(mut vm, lv, rv, span)?,
+        .Sub => match (lv, rv) {
+            (.Num(a), .Num(b)) => check_finite(vm, a - b, span)?,
+            (a, b) => fail vm.make_error(.TypeError, span, "cannot subtract ${b.type_name()} from ${a.type_name()}"),
+        },
+        .Mul => match (lv, rv) {
+            (.Num(a), .Num(b)) => check_finite(vm, a * b, span)?,
+            (.Str(s), .Num(n)) => {
+                let cnt: u64 = if n <= 0.0 { 0 } else { n.trunc().to_u64() }
+                if cnt > 0 && s.len() > vm.limits.max_string_bytes / cnt {
+                    fail vm.make_error(.RuntimeError, span, "repeated string exceeds max_string_bytes")
+                }
+                Val.Str(std.text.repeat(s, cnt))
+            },
+            (.Num(n), .Str(s)) => {
+                let cnt: u64 = if n <= 0.0 { 0 } else { n.trunc().to_u64() }
+                if cnt > 0 && s.len() > vm.limits.max_string_bytes / cnt {
+                    fail vm.make_error(.RuntimeError, span, "repeated string exceeds max_string_bytes")
+                }
+                Val.Str(std.text.repeat(s, cnt))
+            },
+            (a, b) => fail vm.make_error(.TypeError, span, "cannot multiply ${a.type_name()} and ${b.type_name()}"),
+        },
+        .Div => match (lv, rv) {
+            (.Num(a), .Num(b)) => {
+                if b == 0.0 {
+                    fail vm.make_error(.RuntimeError, span, "division by zero")
+                }
+                check_finite(vm, a / b, span)?
+            },
+            (a, b) => fail vm.make_error(.TypeError, span, "cannot divide ${a.type_name()} by ${b.type_name()}"),
+        },
+        .Mod => match (lv, rv) {
+            (.Num(a), .Num(b)) => {
+                if b == 0.0 {
+                    fail vm.make_error(.RuntimeError, span, "division by zero")
+                }
+                check_finite(vm, a % b, span)?
+            },
+            (.Str(fmt), vals) => {
+                let formatted: str = format_string(mut vm, fmt, vals, span)?
+                Val.Str(move formatted)
+            },
+            (a, b) => fail vm.make_error(.TypeError, span, "operator '%' does not operate on ${a.type_name()} and ${b.type_name()}"),
+        },
+        .Eq => Val.Bool(val_equals(mut vm, lv, rv, span)?),
+        .Neq => Val.Bool(!val_equals(mut vm, lv, rv, span)?),
+        .Lt => Val.Bool(val_compare(mut vm, lv, rv, span)? is .Less),
+        .Le => {
+            let ord: Ordering = val_compare(mut vm, lv, rv, span)?
+            Val.Bool((ord is .Less) || (ord is .Equal))
+        },
+        .Gt => Val.Bool(val_compare(mut vm, lv, rv, span)? is .Greater),
+        .Ge => {
+            let ord: Ordering = val_compare(mut vm, lv, rv, span)?
+            Val.Bool((ord is .Greater) || (ord is .Equal))
+        },
+        .In => match (lv, rv) {
+            (.Str(field), .Obj(oid)) => Val.Bool(obj_has_field(vm, oid, field, true)),
+            (a, b) => fail vm.make_error(.TypeError, span, "operator 'in' expects (string, object), got (${a.type_name()}, ${b.type_name()})"),
+        },
+        .BitAnd => match (lv, rv) {
+            (.Num(a), .Num(b)) => {
+                let ia: i64 = truncate_for_bitwise(vm, a, span)?
+                let ib: i64 = truncate_for_bitwise(vm, b, span)?
+                Val.Num((ia & ib).to_f64())
+            },
+            (a, b) => fail vm.make_error(.TypeError, span, "bitwise '&' expects numbers, got (${a.type_name()}, ${b.type_name()})"),
+        },
+        .BitOr => match (lv, rv) {
+            (.Num(a), .Num(b)) => {
+                let ia: i64 = truncate_for_bitwise(vm, a, span)?
+                let ib: i64 = truncate_for_bitwise(vm, b, span)?
+                Val.Num((ia | ib).to_f64())
+            },
+            (a, b) => fail vm.make_error(.TypeError, span, "bitwise '|' expects numbers, got (${a.type_name()}, ${b.type_name()})"),
+        },
+        .BitXor => match (lv, rv) {
+            (.Num(a), .Num(b)) => {
+                let ia: i64 = truncate_for_bitwise(vm, a, span)?
+                let ib: i64 = truncate_for_bitwise(vm, b, span)?
+                Val.Num((ia ^ ib).to_f64())
+            },
+            (a, b) => fail vm.make_error(.TypeError, span, "bitwise '^' expects numbers, got (${a.type_name()}, ${b.type_name()})"),
+        },
+        .Shl => match (lv, rv) {
+            (.Num(a), .Num(b)) => {
+                if b < 0.0 {
+                    fail vm.make_error(.RuntimeError, span, "shift by negative exponent")
+                }
+                let base: i64 = truncate_for_bitwise(vm, a, span)?
+                let exp: i64 = truncate_for_bitwise(vm, b, span)? % 64i64
+                let shifted: i64 = shl_i64_wrap(base, exp.to_u64())
+                Val.Num(shifted.to_f64())
+            },
+            (a, b) => fail vm.make_error(.TypeError, span, "operator '<<' expects numbers, got (${a.type_name()}, ${b.type_name()})"),
+        },
+        .Shr => match (lv, rv) {
+            (.Num(a), .Num(b)) => {
+                if b < 0.0 {
+                    fail vm.make_error(.RuntimeError, span, "shift by negative exponent")
+                }
+                let base: i64 = truncate_for_bitwise(vm, a, span)?
+                let exp: i64 = truncate_for_bitwise(vm, b, span)? & 63i64
+                let shifted: i64 = shr_i64_wrap(base, exp.to_u64())
+                Val.Num(shifted.to_f64())
+            },
+            (a, b) => fail vm.make_error(.TypeError, span, "operator '>>' expects numbers, got (${a.type_name()}, ${b.type_name()})"),
+        },
+        _ => fail vm.make_error(.RuntimeError, span, "unexpected binary operator"),
+    }
+}
+
+@overflow(wrap)
+priv fn shl_i64_wrap(base: i64, shift: u64) -> i64 {
+    base << shift.to_i64()
+}
+
+@overflow(wrap)
+priv fn shr_i64_wrap(base: i64, shift: u64) -> i64 {
+    base >> shift.to_i64()
+}
+
+pub fn check_finite(vm: Vm, n: f64, span: Span) -> Val fails { JsonnetError } {
+    if !n.is_finite() {
+        fail vm.make_error(.InvalidNumber, span, "number overflow or NaN")
+    }
+    Val.Num(n)
+}
+
+/// Evaluate `+` (number addition, string concat with `toString`, array concat, object inheritance).
+pub fn eval_add(mut vm: Vm, a: Val, b: Val, span: Span) -> Val fails { JsonnetError } {
+    match (a, b) {
+        (.Num(x), .Num(y)) => check_finite(vm, x + y, span)?,
+        (.Str(s1), .Str(s2)) => {
+            if s1.len() + s2.len() > vm.limits.max_string_bytes {
+                fail vm.make_error(.RuntimeError, span, "string exceeds max_string_bytes")
+            }
+            let out: str = s1.clone()
+            out.push(s2)
+            Val.Str(move out)
+        },
+        (.Str(s1), other) => {
+            let s2: str = val_to_string(mut vm, other, span)?
+            if s1.len() + s2.len() > vm.limits.max_string_bytes {
+                fail vm.make_error(.RuntimeError, span, "string exceeds max_string_bytes")
+            }
+            let out: str = s1.clone()
+            out.push(s2)
+            Val.Str(move out)
+        },
+        (other, .Str(s2)) => {
+            let s1: str = val_to_string(mut vm, other, span)?
+            if s1.len() + s2.len() > vm.limits.max_string_bytes {
+                fail vm.make_error(.RuntimeError, span, "string exceeds max_string_bytes")
+            }
+            let out: str = s1
+            out.push(s2)
+            Val.Str(move out)
+        },
+        (.Arr(a1), .Arr(a2)) => {
+            let t1: Vec<u64> = vm.arrays[a1].clone()
+            let t2: Vec<u64> = vm.arrays[a2].clone()
+            if t1.len() + t2.len() > vm.limits.max_collection_len {
+                fail vm.make_error(.RuntimeError, span, "concatenated array exceeds max_collection_len")
+            }
+            let merged: Vec<u64> = Vec.with_capacity(t1.len() + t2.len())
+            for t in t1 { merged.push(t) }
+            for t in t2 { merged.push(t) }
+            Val.Arr(vm.alloc_arr(move merged))
+        },
+        (.Obj(o1), .Obj(o2)) => {
+            Val.Obj(obj_extend(mut vm, o1, o2))
+        },
+        (x, y) => fail vm.make_error(.TypeError, span, "cannot add ${x.type_name()} and ${y.type_name()}"),
+    }
+}
+
+/// Jsonnet deep structural equality (`==` and `std.equals`).
+pub fn val_equals(mut vm: Vm, a: Val, b: Val, span: Span) -> bool fails { JsonnetError } {
+    vm.enter_stack(span)?
+    let res: bool = val_equals_inner(mut vm, a, b, span) catch {
+        e => {
+            vm.leave_stack()
+            fail e
+        }
+    }
+    vm.leave_stack()
+    res
+}
+
+priv fn val_equals_inner(mut vm: Vm, a: Val, b: Val, span: Span) -> bool fails { JsonnetError } {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Num(x), .Num(y)) => x == y,
+        (.Str(x), .Str(y)) => x == y,
+        (.Arr(aid), .Arr(bid)) => {
+            if aid == bid {
+                // Still must force? Wait: in Jsonnet [error 'a'] == [error 'a'] could differ if same,
+                // wait: comparing two distinct elements compares element-by-element.
+            }
+            let a_thunks: Vec<u64> = vm.arrays[aid].clone()
+            let b_thunks: Vec<u64> = vm.arrays[bid].clone()
+            if a_thunks.len() != b_thunks.len() {
+                return false
+            }
+            for i in 0..a_thunks.len() {
+                let av: Val = force_thunk(mut vm, a_thunks[i])?
+                let bv: Val = force_thunk(mut vm, b_thunks[i])?
+                if !val_equals(mut vm, av, bv, span)? {
+                    return false
+                }
+            }
+            true
+        },
+        (.Obj(oid1), .Obj(oid2)) => {
+            run_obj_assertions(mut vm, oid1)?
+            run_obj_assertions(mut vm, oid2)?
+            let f1: Vec<str> = obj_field_names(vm, oid1, false)
+            let f2: Vec<str> = obj_field_names(vm, oid2, false)
+            if f1.len() != f2.len() {
+                return false
+            }
+            for i in 0..f1.len() {
+                if f1[i] != f2[i] {
+                    return false
+                }
+            }
+            for k in f1 {
+                let v1: Val = obj_get_field(mut vm, oid1, k, span)?
+                let v2: Val = obj_get_field(mut vm, oid2, k, span)?
+                if !val_equals(mut vm, v1, v2, span)? {
+                    return false
+                }
+            }
+            true
+        },
+        (.Func(_), .Func(_)) => fail vm.make_error(.TypeError, span, "cannot test equality of functions"),
+        _ => false,
+    }
+}
+
+/// Jsonnet ordering comparison (`<`, `<=`, `>`, `>=`, `std.sort`, `std.set*`).
+pub fn val_compare(mut vm: Vm, a: Val, b: Val, span: Span) -> Ordering fails { JsonnetError } {
+    vm.enter_stack(span)?
+    let res: Ordering = val_compare_inner(mut vm, a, b, span) catch {
+        e => {
+            vm.leave_stack()
+            fail e
+        }
+    }
+    vm.leave_stack()
+    res
+}
+
+priv fn val_compare_inner(mut vm: Vm, a: Val, b: Val, span: Span) -> Ordering fails { JsonnetError } {
+    match (a, b) {
+        (.Num(x), .Num(y)) => {
+            if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        },
+        (.Str(x), .Str(y)) => std.text.cmp(x, y),
+        (.Arr(aid), .Arr(bid)) => {
+            let at: Vec<u64> = vm.arrays[aid].clone()
+            let bt: Vec<u64> = vm.arrays[bid].clone()
+            let min_len: u64 = if at.len() < bt.len() { at.len() } else { bt.len() }
+            for i in 0..min_len {
+                let av: Val = force_thunk(mut vm, at[i])?
+                let bv: Val = force_thunk(mut vm, bt[i])?
+                let ord: Ordering = val_compare(mut vm, av, bv, span)?
+                if !(ord is .Equal) {
+                    return ord
+                }
+            }
+            if at.len() < bt.len() { .Less } else if at.len() > bt.len() { .Greater } else { .Equal }
+        },
+        (x, y) => fail vm.make_error(.TypeError, span, "cannot compare ${x.type_name()} and ${y.type_name()}"),
+    }
+}
+
+/// Invoke a Jsonnet function (closure or `std.*` builtin) with pre-allocated argument thunks.
+pub fn call_func_thunks(
+    mut vm: Vm,
+    func_id: u64,
+    move pos_thunks: Vec<u64>,
+    move named_thunks: Vec<(str, u64)>,
+    tailstrict: bool,
+    span: Span,
+) -> Val fails { JsonnetError } {
+    vm.tick(span)?
+    vm.enter_stack(span)?
+    let fdata: FuncData = vm.funcs[func_id].clone()
+    let res: Val = match move fdata {
+        .Builtin(bid) => {
+            call_builtin(mut vm, bid, move pos_thunks, move named_thunks, span) catch {
+                e => {
+                    vm.leave_stack()
+                    fail e
+                }
+            }
+        },
+        .Closure { params, body, env, ctx, span: fn_span } => {
+            let res_c: Val = call_closure_inner(
+                mut vm,
+                move params,
+                body,
+                env,
+                ctx,
+                fn_span,
+                move pos_thunks,
+                move named_thunks,
+                tailstrict,
+                span,
+            ) catch {
+                e => {
+                    vm.leave_stack()
+                    fail e
+                }
+            }
+            move res_c
+        },
+    }
+    vm.leave_stack()
+    res
+}
+
+priv fn call_closure_inner(
+    mut vm: Vm,
+    move params: Vec<Param>,
+    body: u64,
+    closure_env: u64,
+    closure_ctx: Option<ObjCtx>,
+    fn_span: Span,
+    move pos_thunks: Vec<u64>,
+    move named_thunks: Vec<(str, u64)>,
+    tailstrict: bool,
+    call_span: Span,
+) -> Val fails { JsonnetError } {
+    let nparams: u64 = params.len()
+    if pos_thunks.len() > nparams {
+        fail vm.make_error(
+            .RuntimeError,
+            call_span,
+            "too many arguments: function expects at most $nparams, got ${pos_thunks.len()}",
+        )
+    }
+
+    let call_env: u64 = vm.alloc_env(.Some(closure_env))
+    let assigned: Vec<bool> = Vec.with_capacity(nparams)
+    for _ in 0..nparams {
+        assigned.push(false)
+    }
+
+    // Bind positional arguments
+    for i in 0..pos_thunks.len() {
+        vm.envs[call_env].bindings.insert(params[i].name.clone(), pos_thunks[i])
+        assigned[i] = true
+    }
+
+    // Bind named arguments
+    for pair in move named_thunks {
+        let found_idx: Option<u64> = .None
+        for i in 0..nparams {
+            if params[i].name == pair.0 {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(pi) = found_idx else {
+            fail vm.make_error(.RuntimeError, call_span, "function has no parameter named '${pair.0}'")
+        }
+        if assigned[pi] {
+            fail vm.make_error(.RuntimeError, call_span, "parameter '${pair.0}' bound more than once")
+        }
+        vm.envs[call_env].bindings.insert(move pair.0, pair.1)
+        assigned[pi] = true
+    }
+
+    // Fill defaults for unbound parameters (evaluated lazily in call_env unless tailstrict)
+    for i in 0..nparams {
+        if !assigned[i] {
+            let .Some(def_expr) = params[i].default else {
+                fail vm.make_error(.RuntimeError, call_span, "missing argument for parameter '${params[i].name}'")
+            }
+            let tid: u64 = vm.alloc_thunk(ThunkState.Pending {
+                expr: def_expr,
+                env: call_env,
+                ctx: closure_ctx,
+            })
+            vm.envs[call_env].bindings.insert(params[i].name.clone(), tid)
+        }
+    }
+
+    // Under tailstrict, force all bound arguments before evaluating body
+    if tailstrict {
+        for i in 0..nparams {
+            if vm.envs[call_env].bindings.get_cloned_str(params[i].name) is .Some(tid) {
+                let _ = force_thunk(mut vm, tid)?
+            }
+        }
+    }
+
+    vm.push_frame(fn_span, "function call")
+    let out: Val = eval_expr(mut vm, body, call_env, closure_ctx) catch {
+        e => {
+            vm.pop_frame()
+            fail e
+        }
+    }
+    vm.pop_frame()
+    out
+}
+
+/// Convenience helper: invoke a `Val.Func` with already-evaluated `Val` arguments.
+pub fn call_func_vals(mut vm: Vm, func_id: u64, move vals: Vec<Val>, span: Span) -> Val fails { JsonnetError } {
+    let thunks: Vec<u64> = Vec.with_capacity(vals.len())
+    for v in move vals {
+        let tid: u64 = vm.alloc_thunk(ThunkState.Evaluated(move v))
+        thunks.push(tid)
+    }
+    call_func_thunks(mut vm, func_id, move thunks, [], false, span)?
+}
+
+// --- Virtual in-memory import / importstr / importbin ---
+
+/// Normalize a virtual path (collapsing `.` and `..` segments, keeping leading `/` if present).
+pub fn normalize_virtual_path(path: str) -> str {
+    let abs: bool = path.starts_with("/")
+    let parts: Vec<str> = path.split("/")
+    let stack: Vec<str> = []
+    for p in move parts {
+        if p.is_empty() || p == "." {
+            continue
+        }
+        if p == ".." {
+            if !stack.is_empty() && stack[stack.len() - 1] != ".." {
+                stack.truncate(stack.len() - 1)
+            } else if !abs {
+                stack.push("..")
+            }
+        } else {
+            stack.push(move p)
+        }
+    }
+    let joined: str = std.text.join(stack, "/")
+    if abs {
+        let out: str = "/"
+        out.push(joined)
+        out
+    } else {
+        joined
+    }
+}
+
+/// Resolve `import_path` relative to `importer_file`, falling back to root library paths.
+priv fn resolve_virtual_file(vm: Vm, importer: str, import_path: str) -> Option<(str, str)> {
+    // 1. Relative to importer directory
+    let dir_prefix: str = match std.text.rfind(importer, "/") catch { NotFound { .. } => std.u64.MAX } {
+        pos if pos != std.u64.MAX => importer[0..pos + 1].clone(),
+        _ => "",
+    }
+    if !dir_prefix.is_empty() && !import_path.starts_with("/") {
+        let rel_raw: str = dir_prefix.clone()
+        rel_raw.push(import_path)
+        let rel_norm: str = normalize_virtual_path(rel_raw)
+        if vm.files.get_cloned_str(rel_norm) is .Some(content) {
+            return .Some((move rel_norm, move content))
+        }
+    }
+    // 2. Direct normalized lookup (root / library search path)
+    let norm: str = normalize_virtual_path(import_path)
+    if vm.files.get_cloned_str(norm) is .Some(content) {
+        return .Some((move norm, move content))
+    }
+    .None
+}
+
+priv fn current_file_for_span(vm: Vm, span: Span) -> str {
+    if span.file_id < vm.ast.files.len() {
+        vm.ast.files[span.file_id].path.clone()
+    } else {
+        "<input>"
+    }
+}
+
+priv fn eval_import(mut vm: Vm, path: str, span: Span) -> Val fails { JsonnetError } {
+    let importer: str = current_file_for_span(vm, span)
+    let .Some((resolved, content)) = resolve_virtual_file(vm, importer, path) else {
+        fail vm.make_error(.ImportNotFound, span, "import not found: \"$path\"")
+    }
+    // Check cached evaluated import
+    if vm.import_cache.get_cloned_str(resolved) is .Some(cached) {
+        return cached
+    }
+    // Detect circular imports
+    for active in vm.import_in_progress {
+        if active == resolved {
+            fail vm.make_error(.RuntimeError, span, "circular import detected: \"$resolved\"")
+        }
+    }
+    vm.import_in_progress.push(resolved.clone())
+    vm.push_frame(span, "import \"$resolved\"")
+    let val: Val = eval_code_snippet(mut vm, resolved, content) catch {
+        e => {
+            vm.pop_frame()
+            if !vm.import_in_progress.is_empty() {
+                vm.import_in_progress.truncate(vm.import_in_progress.len() - 1)
+            }
+            fail e
+        }
+    }
+    vm.pop_frame()
+    if !vm.import_in_progress.is_empty() {
+        vm.import_in_progress.truncate(vm.import_in_progress.len() - 1)
+    }
+    vm.import_cache.insert(move resolved, val.clone())
+    val
+}
+
+priv fn eval_import_str(mut vm: Vm, path: str, span: Span) -> Val fails { JsonnetError } {
+    let importer: str = current_file_for_span(vm, span)
+    let .Some((_, content)) = resolve_virtual_file(vm, importer, path) else {
+        fail vm.make_error(.ImportNotFound, span, "importstr not found: \"$path\"")
+    }
+    Val.Str(move content)
+}
+
+priv fn eval_import_bin(mut vm: Vm, path: str, span: Span) -> Val fails { JsonnetError } {
+    let importer: str = current_file_for_span(vm, span)
+    let .Some((_, content)) = resolve_virtual_file(vm, importer, path) else {
+        fail vm.make_error(.ImportNotFound, span, "importbin not found: \"$path\"")
+    }
+    let bytes: [u8] = content
+    let vals: Vec<Val> = Vec.with_capacity(bytes.len)
+    for b in bytes {
+        vals.push(Val.Num(b.to_f64()))
+    }
+    Val.Arr(vm.alloc_arr_vals(move vals))
+}
+
+// --- Materialization into public `Value` ---
+
+/// Recursively force all visible fields and array elements of `v` into a `Value` tree.
+pub fn materialize_value(mut vm: Vm, v: Val, span: Span) -> Value fails { JsonnetError } {
+    vm.enter_stack(span)?
+    let res: Value = materialize_value_inner(mut vm, v, span) catch {
+        e => {
+            vm.leave_stack()
+            fail e
+        }
+    }
+    vm.leave_stack()
+    res
+}
+
+priv fn materialize_value_inner(mut vm: Vm, v: Val, span: Span) -> Value fails { JsonnetError } {
+    match v {
+        .Null => Value.Null,
+        .Bool(b) => Value.Bool(b),
+        .Num(n) => {
+            if !n.is_finite() {
+                fail vm.make_error(.ManifestError, span, "cannot manifest non-finite number")
+            }
+            Value.Num(n)
+        },
+        .Str(s) => Value.Str(s.clone()),
+        .Arr(aid) => {
+            let thunks: Vec<u64> = vm.arrays[aid].clone()
+            let items: Vec<Value> = Vec.with_capacity(thunks.len())
+            for tid in thunks {
+                let ev: Val = force_thunk(mut vm, tid)?
+                let mv: Value = materialize_value(mut vm, ev, span)?
+                items.push(move mv)
+            }
+            Value.Arr(move items)
+        },
+        .Obj(oid) => {
+            run_obj_assertions(mut vm, oid)?
+            let keys: Vec<str> = obj_field_names(vm, oid, false)
+            let fields: Vec<(str, Value)> = Vec.with_capacity(keys.len())
+            for k in move keys {
+                let fv: Val = obj_get_field(mut vm, oid, k, span)?
+                let mv: Value = materialize_value(mut vm, fv, span)?
+                fields.push((move k, move mv))
+            }
+            Value.Obj(move fields)
+        },
+        .Func(_) => fail vm.make_error(.ManifestError, span, "couldn't manifest function"),
+    }
+}
+
+/// Convert a materialized `Value` back into an internal `Val` inside `vm` (used by `std.parseJson`).
+pub fn val_from_value(mut vm: Vm, move v: Value) -> Val {
+    match move v {
+        .Null => Val.Null,
+        .Bool(b) => Val.Bool(b),
+        .Num(n) => Val.Num(n),
+        .Str(s) => Val.Str(move s),
+        .Arr(items) => {
+            let vals: Vec<Val> = Vec.with_capacity(items.len())
+            for item in move items {
+                vals.push(val_from_value(mut vm, move item))
+            }
+            Val.Arr(vm.alloc_arr_vals(move vals))
+        },
+        .Obj(pairs) => {
+            let field_order: Vec<str> = Vec.with_capacity(pairs.len())
+            let fields: std.SecureMap<str, FieldDef> = new_smap(vm.sip_key)
+            for p in move pairs {
+                let vv: Val = val_from_value(mut vm, move p.1)
+                field_order.push(p.0.clone())
+                fields.insert(
+                    move p.0,
+                    FieldDef {
+                        source: .Const(move vv),
+                        plus: false,
+                        vis: .Default,
+                        span: Span.none(),
+                    },
+                )
+            }
+            let lid: u64 = vm.alloc_layer(LayerData.Fields {
+                env: 0,
+                outer_root: .None,
+                locals: [],
+                asserts: [],
+                field_order: move field_order,
+                fields: move fields,
+            })
+            Val.Obj(vm.alloc_obj([lid], .None))
+        },
+    }
+}

@@ -1,0 +1,407 @@
+/// Arena-indexed runtime structures for lazy thunks, lexical environments,
+/// object inheritance layers, and builtin/closure functions.
+namespace jsonnet
+
+/// Object evaluation context carried alongside a lexical environment.
+@derive(Copy, Eq, Show)
+pub struct ObjCtx {
+    /// The final derived `self` object (always an `ObjId` whose `top_self` is `.None`).
+    pub self_obj: u64,
+    /// Layer index in `self_obj.layers` currently executing (`super` sees `0..super_idx`).
+    pub super_idx: u64,
+    /// The outermost `$` object enclosing this expression.
+    pub root_obj: u64,
+}
+
+/// Lexical scope frame in `Vm.envs`.
+pub struct EnvData {
+    pub parent: Option<u64>,
+    pub bindings: std.SecureMap<str, u64>,
+}
+
+/// Source of a field's value inside an object layer.
+pub enum FieldSource {
+    /// Unevaluated AST expression evaluated with the layer's object context (and optional
+    /// comprehension-iteration environment override).
+    Ast { expr: u64, env_override: Option<u64> },
+    /// Pre-allocated lazy thunk (e.g. from `std.mapWithKey` or `std.mergePatch`).
+    Thunk(u64),
+    /// Already materialized constant value (e.g. `std.*` builtins or `std.parseJson`).
+    Const(Val),
+}
+
+/// Definition of a single field in an object layer.
+pub struct FieldDef {
+    pub source: FieldSource,
+    pub plus: bool,
+    pub vis: Visibility,
+    pub span: Span,
+}
+
+/// An object-level `assert cond [: msg]` stored on a layer.
+@derive(Copy, Eq, Show)
+pub struct ObjAssert {
+    pub cond: u64,
+    pub msg: Option<u64>,
+    pub span: Span,
+}
+
+/// One layer in an object's inheritance chain (`Vm.layers`).
+pub enum LayerData {
+    /// Normal object literal, comprehension, or programmatically built object layer.
+    Fields {
+        env: u64,
+        outer_root: Option<u64>,
+        locals: Vec<LocalBind>,
+        asserts: Vec<ObjAssert>,
+        field_order: Vec<str>,
+        fields: std.SecureMap<str, FieldDef>,
+    },
+    /// Key omission layer produced by `std.objectRemoveKey(obj, key)`.
+    /// Hides `key` across the `scope_len` layers immediately below this layer without
+    /// breaking `super` inside those layers or hiding keys added below later.
+    OmitKey {
+        key: str,
+        scope_len: u64,
+    },
+}
+
+/// Per-field memoization state on a concrete object instance.
+pub enum FieldCacheEntry {
+    Evaluating,
+    Evaluated(Val),
+}
+
+/// Assertion verification state on a concrete object instance.
+@derive(Copy, Eq, Show)
+pub enum AssertsState {
+    Unchecked,
+    Checking,
+    Checked,
+}
+
+/// Concrete object instance in `Vm.objects`.
+pub struct ObjData {
+    /// Layers ordered from base (`0`) to most-derived (`layers.len() - 1`).
+    pub layers: Vec<u64>,
+    /// `.None` for normal objects; `.Some(derived_self)` for standalone `super` projections.
+    pub top_self: Option<u64>,
+    /// Memoized object-local `EnvId` for each layer index of this object instance.
+    pub layer_envs: Vec<Option<u64>>,
+    /// Memoized field evaluation cache keyed by field name.
+    pub cache: std.SecureMap<str, FieldCacheEntry>,
+    /// Whether this object's assertions have been verified (or are currently running).
+    pub asserts_state: AssertsState,
+}
+
+/// Evaluation state of a lazy thunk in `Vm.thunks`.
+pub enum ThunkState {
+    /// Unevaluated AST expression in a captured lexical environment and object context.
+    Pending { expr: u64, env: u64, ctx: Option<ObjCtx> },
+    /// Unevaluated external code string (from `add_ext_code` / `add_tla_code`).
+    PendingCode { code: str, path: str },
+    /// Lazy 1-argument function application (used by `std.makeArray` and `std.map`).
+    PendingApply1 { func: u64, arg: u64, span: Span },
+    /// Lazy 2-argument function application (used by `std.mapWithIndex` and `std.mapWithKey`).
+    PendingApply2 { func: u64, arg0: u64, arg1: u64, span: Span },
+    /// Currently evaluating (re-entering detects infinite recursion / cyclic thunks).
+    Evaluating,
+    /// Forced and memoized result.
+    Evaluated(Val),
+}
+
+/// Identifier of every built-in function exposed on the `std` object.
+@derive(Copy, Eq, Show)
+pub enum BuiltinId {
+    // Types & Introspection
+    Id,
+    Type,
+    Length,
+    IsString,
+    IsNumber,
+    IsBoolean,
+    IsObject,
+    IsArray,
+    IsFunction,
+    IsNull,
+    Equals,
+    PrimitiveEquals,
+    AssertEqual,
+    ExtVar,
+    Trace,
+    Xor,
+    Xnor,
+    // Math
+    Abs,
+    Sign,
+    Floor,
+    Ceil,
+    Round,
+    Max,
+    Min,
+    Clamp,
+    Mod,
+    Modulo,
+    Pow,
+    Sqrt,
+    Log,
+    Log2,
+    Log10,
+    Exp,
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Atan2,
+    Hypot,
+    Mantissa,
+    Exponent,
+    Deg2Rad,
+    Rad2Deg,
+    IsEven,
+    IsOdd,
+    IsInteger,
+    IsDecimal,
+    Sum,
+    Avg,
+    // Strings, Formatting, Escaping, Parsing, Encoding, Crypto
+    Format,
+    ToString,
+    Codepoint,
+    Char,
+    Substr,
+    StartsWith,
+    EndsWith,
+    AsciiLower,
+    AsciiUpper,
+    StrReplace,
+    Split,
+    SplitLimit,
+    SplitLimitR,
+    Join,
+    DeepJoin,
+    Lines,
+    StringChars,
+    FindSubstr,
+    IsEmpty,
+    EqualsIgnoreCase,
+    StripChars,
+    LstripChars,
+    RstripChars,
+    Trim,
+    ResolvePath,
+    EscapeStringJson,
+    EscapeStringBash,
+    EscapeStringPython,
+    EscapeStringDollars,
+    EscapeStringXml,
+    ParseInt,
+    ParseOctal,
+    ParseHex,
+    ParseJson,
+    ManifestJson,
+    ManifestJsonEx,
+    ManifestJsonMinified,
+    ManifestYamlDoc,
+    ManifestYamlStream,
+    ManifestIni,
+    ManifestToml,
+    ManifestTomlEx,
+    ManifestPython,
+    ManifestPythonVars,
+    ManifestXmlJsonml,
+    EncodeUtf8,
+    DecodeUtf8,
+    Base64,
+    Base64Decode,
+    Base64DecodeBytes,
+    Md5,
+    Sha1,
+    Sha256,
+    Sha512,
+    // Arrays & Sets
+    MakeArray,
+    Range,
+    Slice,
+    Map,
+    MapWithIndex,
+    Filter,
+    FilterMap,
+    FlatMap,
+    Foldl,
+    Foldr,
+    FlattenArrays,
+    FlattenDeepArray,
+    Reverse,
+    Sort,
+    Uniq,
+    Set,
+    SetMember,
+    SetUnion,
+    SetInter,
+    SetDiff,
+    Member,
+    Contains,
+    Count,
+    Find,
+    Remove,
+    RemoveAt,
+    All,
+    Any,
+    MinArray,
+    MaxArray,
+    Repeat,
+    // Objects
+    ObjectFields,
+    ObjectFieldsAll,
+    ObjectFieldsEx,
+    ObjectHas,
+    ObjectHasAll,
+    ObjectHasEx,
+    ObjectValues,
+    ObjectValuesAll,
+    ObjectKeysValues,
+    ObjectKeysValuesAll,
+    ObjectRemoveKey,
+    MapWithKey,
+    Get,
+    Prune,
+    MergePatch,
+}
+
+/// Function value stored in `Vm.funcs`.
+pub enum FuncData {
+    Closure {
+        params: Vec<Param>,
+        body: u64,
+        env: u64,
+        ctx: Option<ObjCtx>,
+        span: Span,
+    },
+    Builtin(BuiltinId),
+}
+
+/// Fixed pure SipHash key for HashDoS-resistant `SecureMap` instances without host RNG (`caps: []`).
+pub fn pure_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x6au8, 0x73u8, 0x6fu8, 0x6eu8, 0x6eu8, 0x65u8, 0x74u8, 0x5fu8,
+        0x62u8, 0x6cu8, 0x6fu8, 0x6fu8, 0x64u8, 0x30u8, 0x31u8, 0x76u8,
+    ])
+}
+
+/// Construct an empty `SecureMap` using the VM's pure `SipKey`.
+pub fn new_smap<V>(key: std.crypto.SipKey) -> std.SecureMap<str, V> {
+    std.SecureMap.with_key(key)
+}
+
+/// Walk `layers[0..max_excl]` from top (`max_excl - 1`) downward to find the first layer
+/// defining `field`, honoring `LayerData.OmitKey` scopes. Returns `.Some(layer_pos)` or `.None`.
+pub fn find_field_layer(
+    all_layers: [LayerData],
+    obj_layers: [u64],
+    max_excl: u64,
+    field: str,
+) -> Option<u64> {
+    let idx: u64 = max_excl
+    while idx > 0 {
+        idx -= 1
+        let lid: u64 = obj_layers[idx]
+        match all_layers[lid] {
+            .Fields { fields, .. } => {
+                if fields.contains_str(field) {
+                    return .Some(idx)
+                }
+            },
+            .OmitKey { key, scope_len } => {
+                if key == field {
+                    if scope_len >= idx {
+                        return .None
+                    }
+                    idx -= scope_len
+                }
+            },
+        }
+    }
+    .None
+}
+
+/// Compute the effective visibility of `field` across `obj_layers[0..max_excl]`:
+/// returns `.None` if absent, `.Some(true)` if visible, `.Some(false)` if hidden.
+pub fn resolve_field_visibility(
+    all_layers: [LayerData],
+    obj_layers: [u64],
+    max_excl: u64,
+    field: str,
+) -> Option<bool> {
+    let found: bool = false
+    let idx: u64 = max_excl
+    while idx > 0 {
+        idx -= 1
+        let lid: u64 = obj_layers[idx]
+        match all_layers[lid] {
+            .Fields { fields, .. } => {
+                if fields.get_view_str(field) is .Some(fdef) {
+                    found = true
+                    if fdef.vis is .Hidden {
+                        return .Some(false)
+                    }
+                    if fdef.vis is .Visible {
+                        return .Some(true)
+                    }
+                }
+            },
+            .OmitKey { key, scope_len } => {
+                if key == field {
+                    if found {
+                        return .Some(true)
+                    }
+                    if scope_len >= idx {
+                        return .None
+                    }
+                    idx -= scope_len
+                }
+            },
+        }
+    }
+    if found { .Some(true) } else { .None }
+}
+
+/// Collect all field names of `obj_layers` (either visible-only or including hidden),
+/// sorted lexicographically (the Jsonnet specification canonical order).
+pub fn collect_object_fields(
+    all_layers: [LayerData],
+    obj_layers: [u64],
+    include_hidden: bool,
+    sip_key: std.crypto.SipKey,
+) -> Vec<str> {
+    let seen: std.SecureMap<str, bool> = new_smap(sip_key)
+    let candidates: Vec<str> = []
+    let n: u64 = obj_layers.len
+    for idx in 0..n {
+        let lid: u64 = obj_layers[idx]
+        match all_layers[lid] {
+            .Fields { field_order, .. } => {
+                for k in field_order {
+                    if !seen.contains_str(k) {
+                        seen.insert(k.clone(), true)
+                        candidates.push(k.clone())
+                    }
+                }
+            },
+            .OmitKey { .. } => {},
+        }
+    }
+
+    let out: Vec<str> = Vec.with_capacity(candidates.len())
+    for k in move candidates {
+        if resolve_field_visibility(all_layers, obj_layers, n, k) is .Some(is_vis) {
+            if include_hidden || is_vis {
+                out.push(move k)
+            }
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(a, b) }
+    out
+}

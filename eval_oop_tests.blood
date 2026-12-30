@@ -1,0 +1,266 @@
+/// Tests for lazy evaluation semantics, prototype OOP inheritance (`self`/`super`/`$`),
+/// deep merge (`+:`), visibility (`:`/`::`/`:::`), object locals & assertions, closures,
+/// virtual in-memory imports, `extVar`/`tlaVar`, and stack/step guards.
+namespace jsonnet
+
+test "lazy: hidden or unaccessed error field does NOT fire" {
+    // Hidden field with error never manifested
+    assert eval_to_json("{ a: 1, bad:: error 'boom' }")? == "{\"a\":1}"
+    // Visible field with error not accessed when selecting another field
+    assert eval_to_json("{ a: 1, bad: error 'boom' }.a")? == "1"
+    // Unused local with error never evaluated
+    assert eval_to_json("local dead = error 'never'; 42")? == "42"
+    // Unused function argument is lazy; tailstrict makes it eager
+    assert eval_to_json("local f(x) = 7; f(error 'lazy')")? == "7"
+    let ts_err: JsonnetError = try {
+        let _ = eval_to_json("local f(x) = 7; f(error 'eager') tailstrict")?
+        simple_error(.RuntimeError, "expected error")
+    } catch { e => e }
+    assert ts_err.kind == .UserError
+    assert ts_err.message == "eager"
+    // Lazy std.get default not evaluated when field exists
+    assert eval_to_json("std.get({ a: 10 }, 'a', error 'unused')")? == "10"
+    // Lazy std.makeArray and std.map
+    assert eval_to_json("std.makeArray(5, function(i) if i == 3 then error 'bad3' else i * 10)[2]")? == "20"
+    assert eval_to_json("std.map(function(x) if x == 0 then error 'div0' else 10 / x, [2, 0, 5])[0]")? == "5"
+}
+
+test "local: mutual recursion and shadowing" {
+    assert eval_to_json("local a = b + 1, b = 41; a")? == "42"
+    let even_odd: str = """
+        local even(n) = if n == 0 then true else odd(n - 1),
+              odd(n) = if n == 0 then false else even(n - 1);
+        [even(6), odd(6), even(7), odd(7)]
+    """
+    assert eval_to_json(even_odd)? == "[true,false,false,true]"
+    let fact: str = "local fact(n) = if n <= 1 then 1 else n * fact(n - 1); fact(6)"
+    assert eval_to_json(fact)? == "720"
+    assert eval_to_json("local x = 1; local x = 2; x")? == "2"
+    assert eval_to_json("local x = 1; local y = x + 10; y")? == "11"
+    // In Jsonnet, `local x = x + 10` is self-referential (letrec) and triggers cycle detection
+    let self_ref_err: JsonnetError = try {
+        let _ = eval_to_json("local x = 1; local x = x + 10; x")?
+        simple_error(.RuntimeError, "expected cycle")
+    } catch { e => e }
+    assert self_ref_err.kind == .StackOverflow
+}
+
+test "oop: self late binding, super, standalone super, and $" {
+    let src1: str = """
+        local base = {
+            host: 'localhost',
+            port: 8080,
+            url: 'http://' + self.host + ':' + self.port,
+        };
+        base + { host: 'prod.internal' }
+    """
+    assert eval_to_json(src1)? == "{\"host\":\"prod.internal\",\"port\":8080,\"url\":\"http://prod.internal:8080\"}"
+
+    // Multi-level super chain
+    let src2: str = """
+        local a = { x: 1, y: self.x + 10 };
+        local b = a + { x: super.x + 1 };
+        local c = b + { x: super.x * 10, has_y: 'y' in super, sup_fields: std.objectFields(super) };
+        c
+    """
+    assert eval_to_json(src2)? == "{\"has_y\":true,\"sup_fields\":[\"x\",\"y\"],\"x\":20,\"y\":30}"
+
+    // Outermost $ preserved across nested objects and overridden by inheritance
+    let src3: str = """
+        local tmpl = {
+            env: 'dev',
+            service: {
+                name: 'api',
+                full: self.name + '-' + $.env,
+            },
+        };
+        (tmpl + { env: 'prod' }).service.full
+    """
+    assert eval_to_json(src3)? == "\"api-prod\""
+
+    // Lexical outer $ isolation: an object defined outside keeps its own $
+    let src4: str = """
+        local outer = { x: 1, y: $.x };
+        { x: 99, embedded: outer }.embedded.y
+    """
+    assert eval_to_json(src4)? == "1"
+}
+
+test "oop: visibility (: :: :::) and deep merge (+:)" {
+    let vis_src: str = """
+        local base = {
+            vis: 1,
+            hid:: 2,
+            still_hid:: 3,
+            unhid:: 4,
+        };
+        local child = base + {
+            vis:: 10,
+            still_hid: 30,
+            unhid::: 40,
+        };
+        {
+            fields: std.objectFields(child),
+            all_fields: std.objectFieldsAll(child),
+            hid_val: child.still_hid,
+            unhid_val: child.unhid,
+        }
+    """
+    assert eval_to_json(vis_src)? == "{\"all_fields\":[\"hid\",\"still_hid\",\"unhid\",\"vis\"],\"fields\":[\"unhid\"],\"hid_val\":30,\"unhid_val\":40}"
+
+    let plus_src: str = """
+        local base = {
+            cfg: { a: 1, b: 2 },
+            tags: ['v1'],
+            count: 10,
+            msg: 'hi',
+        };
+        base + {
+            cfg+: { b: 20, c: 30 },
+            tags+: ['v2'],
+            count+: 5,
+            msg+: '!',
+            fresh+: { ok: true },
+        }
+    """
+    assert eval_to_json(plus_src)? == "{\"cfg\":{\"a\":1,\"b\":20,\"c\":30},\"count\":15,\"fresh\":{\"ok\":true},\"msg\":\"hi!\",\"tags\":[\"v1\",\"v2\"]}"
+}
+
+test "oop: object locals, methods, assertions, and computed keys" {
+    let src: str = """
+        {
+            local me = self,
+            local factor = 3,
+            base: 10,
+            scale(n, offset=0):: me.base * factor + n + offset,
+            result: self.scale(5, offset=2),
+            ['dyn_' + 'key']: 99,
+            [null]: error 'skipped null field',
+        }
+    """
+    assert eval_to_json(src)? == "{\"base\":10,\"dyn_key\":99,\"result\":37}"
+
+    // Object assertion passes when satisfied by inheritance
+    assert eval_to_json("{ assert 'x' in self : 'need x', y: 1 } + { x: 2 }")? == "{\"x\":2,\"y\":1}"
+
+    // Object assertion fails when accessed without satisfaction
+    let err: JsonnetError = try {
+        let _ = eval_to_json("{ assert 'x' in self : 'need x', y: 1 }.y")?
+        simple_error(.RuntimeError, "expected assert failure")
+    } catch { e => e }
+    assert err.kind == .AssertFailed
+    assert err.message.contains("need x")
+}
+
+test "closures: defaults referencing earlier params and named arguments" {
+    let src: str = """
+        local make(a, b=a * 2, c=b + 1) = [a, b, c];
+        {
+            p1: make(3),
+            p2: make(3, c=100),
+            p3: make(b=10, a=4),
+        }
+    """
+    assert eval_to_json(src)? == "{\"p1\":[3,6,7],\"p2\":[3,6,100],\"p3\":[4,10,11]}"
+}
+
+test "comprehensions: nested arrays, objects, comma-before-for, and locals" {
+    let arr_c: str = "[[x, y] for x in [1, 2, 3] if x != 2 for y in [10, 20]]"
+    assert eval_to_json(arr_c)? == "[[1,10],[1,20],[3,10],[3,20]]"
+
+    let arr_comma: str = "[x * x, for x in std.range(1, 4) if x % 2 == 1]"
+    assert eval_to_json(arr_comma)? == "[1,9]"
+
+    let obj_c: str = "{ local doubled = x * 2, ['k' + x]: doubled for x in [1, 2, 3] if x > 1 }"
+    assert eval_to_json(obj_c)? == "{\"k2\":4,\"k3\":6}"
+
+    // Null keys skipped in object comprehensions
+    let obj_null: str = "{ [if x % 2 == 0 then 'e' + x else null]: x for x in [1, 2, 3, 4] }"
+    assert eval_to_json(obj_null)? == "{\"e2\":2,\"e4\":4}"
+}
+
+test "vm: in-memory import, importstr, importbin, relative paths, thisFile, and circular detection" {
+    let vm: Vm = Vm.new()
+    vm.add_file("lib/math.libsonnet", "{ double(x):: x * 2, file: std.thisFile }")
+    vm.add_file("app/helpers.libsonnet", "local m = import '../lib/math.libsonnet'; { val: m.double(21), from: m.file, here: std.thisFile }")
+    vm.add_file("data/hello.txt", "ABC")
+
+    let res: str = vm.eval_to_json("""
+        local h = import 'app/helpers.libsonnet';
+        local h2 = import 'app/helpers.libsonnet';
+        {
+            v: h.val,
+            same: h == h2,
+            from: h.from,
+            here: h.here,
+            txt: importstr 'data/hello.txt',
+            bin: importbin 'data/hello.txt',
+        }
+    """)?
+    assert res == "{\"bin\":[65,66,67],\"from\":\"lib/math.libsonnet\",\"here\":\"app/helpers.libsonnet\",\"same\":true,\"txt\":\"ABC\",\"v\":42}"
+
+    // Circular import cleanly fails
+    vm.add_file("cyc_a.jsonnet", "import 'cyc_b.jsonnet'")
+    vm.add_file("cyc_b.jsonnet", "import 'cyc_a.jsonnet'")
+    let cerr: JsonnetError = try {
+        let _ = vm.eval_to_json("import 'cyc_a.jsonnet'")?
+        simple_error(.RuntimeError, "expected circular import error")
+    } catch { e => e }
+    assert cerr.message.contains("circular import")
+}
+
+test "vm: extVar, extCode, tlaVar, and tlaCode" {
+    let vm: Vm = Vm.new()
+    vm.add_ext_var("env", "staging")
+    vm.add_ext_code("replicas", "2 + 3")
+    vm.add_ext_code("unused_bad", "error 'should not run'")
+    vm.add_tla_var("region", "us-east-1")
+    vm.add_tla_code("scale", "10")
+
+    let src: str = """
+        function(region, scale=1, opt='ok') {
+            env: std.extVar('env'),
+            replicas: std.extVar('replicas'),
+            region: region,
+            scale: scale,
+            opt: opt,
+        }
+    """
+    assert vm.eval_to_json(src)? == "{\"env\":\"staging\",\"opt\":\"ok\",\"region\":\"us-east-1\",\"replicas\":5,\"scale\":10}"
+}
+
+test "guards: stack overflow, cyclic thunks, and step limit produce JsonnetError with stack" {
+    // Cyclic local thunk
+    let e1: JsonnetError = try {
+        let _ = eval_to_json("local x = x; x")?
+        simple_error(.RuntimeError, "expected cycle")
+    } catch { e => e }
+    assert e1.kind == .StackOverflow
+
+    // Cyclic self fields
+    let e2: JsonnetError = try {
+        let _ = eval_to_json("{ a: self.b, b: self.a }.a")?
+        simple_error(.RuntimeError, "expected cycle")
+    } catch { e => e }
+    assert e2.kind == .StackOverflow
+    assert !e2.stack.is_empty()
+    assert e2.format().contains("RUNTIME ERROR")
+
+    // Infinite recursion caught by max_stack
+    let lim: EvalLimits = EvalLimits { max_stack: 32, max_steps: 50_000 }
+    let vm: Vm = Vm.with_limits(lim)
+    let e3: JsonnetError = try {
+        let _ = vm.eval_to_json("local f(n) = f(n + 1); f(0)")?
+        simple_error(.RuntimeError, "expected overflow")
+    } catch { e => e }
+    assert e3.kind == .StackOverflow
+
+    // Step limit caught by max_steps
+    let lim2: EvalLimits = EvalLimits { max_stack: 256, max_steps: 200 }
+    let vm2: Vm = Vm.with_limits(lim2)
+    let e4: JsonnetError = try {
+        let _ = vm2.eval_to_json("[x for x in std.range(1, 1000)]")?
+        simple_error(.RuntimeError, "expected step limit")
+    } catch { e => e }
+    assert e4.kind == .StepLimitExceeded
+}

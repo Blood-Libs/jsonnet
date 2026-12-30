@@ -1,0 +1,8 @@
+/// Pure Blood Google Jsonnet data templating language parser, lazy evaluator, and standard library.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, 100% freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "jsonnet"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

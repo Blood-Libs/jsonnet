@@ -1,0 +1,177 @@
+/// Arena-indexed Abstract Syntax Tree (`AstPool`, `Expr`) for Jsonnet.
+namespace jsonnet
+
+/// Field visibility modifier in a Jsonnet object literal or comprehension.
+@derive(Copy, Eq, Show)
+pub enum Visibility {
+    /// `:` — inherits visibility from `super`, defaulting to visible.
+    Default,
+    /// `::` — hidden from JSON manifestation and `std.objectFields`.
+    Hidden,
+    /// `:::` — forced visible even if `super` hid the field.
+    Visible,
+}
+
+/// Binary operators in Jsonnet.
+@derive(Copy, Eq, Show)
+pub enum BinOp {
+    Or,
+    And,
+    BitOr,
+    BitXor,
+    BitAnd,
+    Eq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    In,
+    Shl,
+    Shr,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+}
+
+/// Unary prefix operators in Jsonnet.
+@derive(Copy, Eq, Show)
+pub enum UnOp {
+    Plus,
+    Minus,
+    Not,
+    BitNot,
+}
+
+/// Formal function parameter with optional default value expression (`ExprId`).
+@derive(Eq, Show)
+pub struct Param {
+    pub name: str,
+    pub default: Option<u64>,
+}
+
+/// Function call argument, positional (`name: .None`) or named (`name: .Some(id)`).
+@derive(Eq, Show)
+pub struct Arg {
+    pub name: Option<str>,
+    pub expr: u64,
+}
+
+/// One binding inside a `local` expression or object-level `local`.
+@derive(Eq, Show)
+pub struct LocalBind {
+    pub name: str,
+    pub expr: u64,
+    pub span: Span,
+}
+
+/// One clause in an array or object comprehension (`for x in iter` or `if cond`).
+@derive(Eq, Show)
+pub enum CompSpec {
+    For { var: str, iter: u64, span: Span },
+    If { cond: u64, span: Span },
+}
+
+/// Field name in an object literal: static identifier/string or computed `[expr]`.
+@derive(Eq, Show)
+pub enum FieldName {
+    Fixed(str),
+    Expr(u64),
+}
+
+/// Member inside a Jsonnet object literal `{ ... }`.
+@derive(Eq, Show)
+pub enum ObjMember {
+    Local(LocalBind),
+    Assert { cond: u64, msg: Option<u64>, span: Span },
+    Field { name: FieldName, plus: bool, vis: Visibility, expr: u64, span: Span },
+}
+
+/// Jsonnet AST expression stored in `AstPool.exprs` and addressed by `u64` (`ExprId`).
+pub enum Expr {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(str),
+    SelfRef,
+    SuperRef,
+    Dollar,
+    Var(str),
+    Arr(Vec<u64>),
+    ArrComp { body: u64, specs: Vec<CompSpec> },
+    Obj { members: Vec<ObjMember> },
+    ObjComp {
+        locals: Vec<LocalBind>,
+        key: u64,
+        plus: bool,
+        vis: Visibility,
+        value: u64,
+        specs: Vec<CompSpec>,
+        field_span: Span,
+    },
+    FieldAccess { target: u64, field: str },
+    Index { target: u64, index: u64 },
+    SuperField { field: str },
+    SuperIndex { index: u64 },
+    Slice { target: u64, start: Option<u64>, end: Option<u64>, step: Option<u64> },
+    Apply { target: u64, args: Vec<Arg>, tailstrict: bool },
+    Unary { op: UnOp, expr: u64 },
+    Binary { op: BinOp, lhs: u64, rhs: u64 },
+    If { cond: u64, then_branch: u64, else_branch: Option<u64> },
+    Local { binds: Vec<LocalBind>, body: u64 },
+    Func { params: Vec<Param>, body: u64 },
+    Assert { cond: u64, msg: Option<u64>, body: u64 },
+    Error(u64),
+    Import(str),
+    ImportStr(str),
+    ImportBin(str),
+    InSuper { key: u64 },
+    ObjExtend { lhs: u64, rhs: u64 },
+}
+
+/// Source file record stored in `AstPool.files` for diagnostics and stack traces.
+@derive(Eq, Show)
+pub struct FileEntry {
+    pub path: str,
+    pub src: str,
+}
+
+/// Flat arena owning all parsed AST expressions, spans, and source texts.
+pub struct AstPool {
+    pub exprs: Vec<Expr>,
+    pub spans: Vec<Span>,
+    pub files: Vec<FileEntry>,
+}
+
+/// Create an empty AST arena.
+pub fn AstPool.new() -> AstPool {
+    AstPool { exprs: [], spans: [], files: [] }
+}
+
+/// Register a source file in the AST arena and return its `file_id`.
+pub fn AstPool.add_file(mut pool: AstPool, path: str, src: str) -> u64 {
+    let id: u64 = pool.files.len()
+    pool.files.push(FileEntry { path: path.clone(), src: src.clone() })
+    id
+}
+
+/// Append an expression and its span to the AST arena and return its `ExprId`.
+pub fn AstPool.push(mut pool: AstPool, move expr: Expr, span: Span) -> u64 {
+    let id: u64 = pool.exprs.len()
+    pool.exprs.push(move expr)
+    pool.spans.push(span)
+    id
+}
+
+/// Resolve a `Span` into `(file_path, line, col, byte_offset)`.
+pub fn AstPool.resolve_span(pool: AstPool, span: Span) -> (str, u64, u64, u64) {
+    if span.file_id < pool.files.len() {
+        let f = pool.files[span.file_id]
+        let (line, col) = line_col_at(f.src, span.offset)
+        (f.path.clone(), line, col, span.offset)
+    } else {
+        ("<input>", 0, 0, span.offset)
+    }
+}

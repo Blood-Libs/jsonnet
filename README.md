@@ -1,0 +1,109 @@
+# jsonnet
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/jsonnet@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Pure Blood `v0.0.26` implementation of the **Google Jsonnet** data templating language — complete lexer, recursive-descent/precedence-climbing parser, arena-indexed lazy evaluator with prototype object inheritance, virtual in-memory `import`/`importstr`/`importbin`, external variables (`extVar`/`extCode`), Top-Level Arguments (`tlaVar`/`tlaCode`), multi-format manifestors, and **151 `std.*` built-in functions** (plus `std.pi` and `std.thisFile`).
+
+- **`caps: []`, `0 unsafe`, `0` external dependencies** — 100% pure Blood over `std`, compatible with native LLVM and freestanding `wasm32-unknown-unknown`.
+- **True lazy evaluation with memoization** — object fields, `local` bindings (including mutual recursion), function arguments (unless `tailstrict`), and lazy `std` combinators (`makeArray`, `map`, `mapWithIndex`, `mapWithKey`, `get` default, `minArray`/`maxArray`/`avg` `onEmpty`, `trace` `rest`) evaluate strictly on demand and cache per instance.
+- **Faithful Jsonnet prototype OOP** — late-bound `self`, `super.x`/`super[e]`/`e in super` and standalone `super`, outermost `$`, deep merge `+:`, field visibility (`:` default, `::` hidden, `:::` visible), object-level `local`s and deferred `assert`s, and OOP-preserving `std.objectRemoveKey`.
+- **Arena-indexed VM heap & safety limits** — flat `Vec` arenas for AST nodes, thunks, lexical environments, arrays, and object layers, protected by `std.SecureMap` (SipHash), configurable `EvalLimits` (`max_parse_depth`, `max_stack`, `max_steps`, `max_string_bytes`, `max_collection_len`), cycle detection, and full evaluation stack traces.
+
+## Installation
+
+```sh
+blood pkg add github:Blood-Libs/jsonnet@v0.1.0
+```
+
+## Quick Start
+
+### Evaluate Jsonnet to JSON or a Typed `Value`
+
+```blood
+// Compact JSON
+let compact: str = jsonnet.eval_to_json("""
+    local base = {
+        host: 'localhost',
+        port: 8080,
+        url: 'http://%(host)s:%(port)d' % self,
+        secret:: error 'hidden fields are never manifested',
+    };
+    base { host: 'api.internal' }
+""")?
+assert compact == "{\"host\":\"api.internal\",\"port\":8080,\"url\":\"http://api.internal:8080\"}"
+
+// Pretty JSON (2-space indent)
+let pretty: str = jsonnet.eval_to_json_pretty("{ a: [1, 2], b: { ok: true } }", 2)?
+
+// Materialized Value tree
+let v: jsonnet.Value = jsonnet.eval("{ replicas: 3, kind: 'Deployment' }")?
+assert v.get_view("kind") is .Some(.Str("Deployment"))
+```
+
+### Virtual In-Memory Imports, `extVar`, `tlaVar`, and Custom Limits
+
+```blood
+let vm: jsonnet.Vm = jsonnet.Vm.with_limits(jsonnet.EvalLimits {
+    max_parse_depth: 128,
+    max_stack: 256,
+    max_steps: 2_000_000,
+})
+vm.add_file("lib/common.libsonnet", "{ tag(env):: 'svc-' + env }")
+vm.add_ext_var("env", "prod")
+vm.add_ext_code("replicas", "2 + 1")
+vm.add_tla_var("region", "us-east-1")
+
+let out: str = vm.eval_to_json("""
+    local common = import 'lib/common.libsonnet';
+    function(region) {
+        name: common.tag(std.extVar('env')),
+        replicas: std.extVar('replicas'),
+        region: region,
+    }
+""")?
+assert out == "{\"name\":\"svc-prod\",\"region\":\"us-east-1\",\"replicas\":3}"
+```
+
+## API Overview
+
+| Entry Point | Purpose |
+|---|---|
+| `jsonnet.eval(src)` | Evaluate Jsonnet to a materialized `jsonnet.Value` |
+| `jsonnet.eval_to_json(src)` | Evaluate and manifest to compact RFC 8259 JSON |
+| `jsonnet.eval_to_json_pretty(src, indent)` | Evaluate and manifest to pretty-printed JSON |
+| `jsonnet.Vm.new()` / `Vm.with_limits(limits)` | Create a reusable pure in-memory Jsonnet VM |
+| `vm.add_file(path, content)` | Register a virtual file for `import` / `importstr` / `importbin` |
+| `vm.add_ext_var(k, v)` / `vm.add_ext_code(k, expr)` | Bind external variables for `std.extVar(k)` |
+| `vm.add_tla_var(k, v)` / `vm.add_tla_code(k, expr)` | Bind Top-Level Arguments for top-level functions |
+| `vm.eval(src)` / `vm.eval_named(file, src)` | Evaluate with VM files/vars/TLAs to `Value` |
+| `vm.eval_to_json(src)` / `vm.eval_to_json_pretty(src, n)` / `vm.eval_to_yaml(src)` | Evaluate and manifest directly to JSON or YAML |
+| `jsonnet.parse(src)` / `jsonnet.lex(src, id, file)` | Standalone parser and lexer over `[u8]` |
+| `err.format()` | Render `JsonnetError` with `file:line:col` and full stack trace |
+
+## Parity & Coverage vs `CertainLach/jrsonnet`
+
+| Area | Status | Details |
+|---|---|---|
+| **Lexing** | Full | `//`, `#`, `/* */` comments; `"..."`/`'...'` escapes + UTF-16 surrogates; verbatim `@"..."`/`@'...'`; `|||` & `|||-` text blocks with exact dedent & chomp; numbers & keywords |
+| **Syntax & Precedence** | Full | All 19 binary ops, 4 unary ops, exact spec precedence, slices (`[a:b:c]`, `[::step]`), `obj { ... }` shorthand, `e in super`, `tailstrict`, methods, computed keys, nested array/object comprehensions |
+| **Lazy Evaluation & OOP** | Full | Lazy thunks + memoization, mutual recursion (`local`), `self`/`super`/`$`, standalone `super`, deep merge `+:`, `:`, `::`, `:::`, object `local`s, deferred object `assert`s, OOP-safe `std.objectRemoveKey` |
+| **Imports / ExtVars / TLAs** | Full (in-memory) | Virtual filesystem (`add_file`) with relative path resolution, `std.thisFile`, import caching, circular import detection, `import`, `importstr`, `importbin`, `extVar`/`extCode`, `tlaVar`/`tlaCode` |
+| **Standard Library (`std.*`)** | 151 functions + `pi` + `thisFile` | Types/intro (17), Math (34), Strings/Formatting/Parsing/Encoding/Crypto (55: full `std.format`/`%`, UTF-8, Base64, MD5, SHA-1, SHA-256, SHA-512), Arrays & Sets with `keyF` (31), Objects + `prune` + RFC 7396 `mergePatch` (14), named-arg parity |
+| **Manifest Formatters** | Full | `manifestJson`, `manifestJsonEx`, `manifestJsonMinified`, `manifestYamlDoc`, `manifestYamlStream`, `manifestIni`, `manifestToml`, `manifestTomlEx`, `manifestPython`, `manifestPythonVars`, `manifestXmlJsonml` |
+| **Safety & Determinism** | Full | `caps: []`, `0 unsafe`, `std.SecureMap` SipHash, `max_parse_depth`, `max_stack`, `max_steps`, `max_string_bytes`, `max_collection_len` |
+| **Known Phase-2 Omissions** | Documented | `std.parseYaml` (YAML parser), `std.native` host callback registry, `std.sha3`, experimental `jrsonnet` extensions (`??` null-coalesce, `exp-bigint`, `exp-regex`, `exp-preserve-order`), and host filesystem/CLI importer (intentional for `caps: []` purity) |
+
+## Verification
+
+```sh
+blood check
+blood test --engine vm
+blood lint
+```
+
+## Credits & License
+
+MIT License — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
+Independently implemented in pure Blood; language semantics, standard library specifications, and conformance scenarios studied from `CertainLach/jrsonnet` (`1b1f1f9a212868529fceb38f6f3786cb3543014b`, MIT) and the Google Jsonnet specification.

@@ -1,0 +1,149 @@
+/// Tests for Jsonnet lexing, parsing, comments, strings, text blocks,
+/// operator precedence, slicing, depth guards, and error spans.
+namespace jsonnet
+
+test "comments: line //, #, and block /* */" {
+    let src: str = """
+        // C++ style line comment
+        # Shell style line comment
+        /* block comment
+           spanning multiple lines */
+        local /* inline */ x = 40; // trailing
+        # another comment
+        x + /* two */ 2
+    """
+    assert eval_to_json(src)? == "42"
+}
+
+test "comments: unterminated block comment fails with LexError and span" {
+    let err: JsonnetError = try {
+        let _ = eval_to_json("1 +\n/* oops")?
+        simple_error(.RuntimeError, "expected failure")
+    } catch {
+        e => e
+    }
+    assert err.kind == .LexError
+    assert err.line == 2
+    assert err.col == 1
+}
+
+test "strings: double, single, escapes, and unicode surrogates" {
+    assert eval_to_json("\"hello\\nworld\\t\\\"'\\\\\\/\\b\\f\\r\"")? == "\"hello\\nworld\\t\\\"'\\\\/\\b\\f\\r\""
+    assert eval_to_json("'single\\'quoted \"double\"'")? == "\"single'quoted \\\"double\\\"\""
+    assert eval_to_json("\"\\u0041\\u00e9\\uD83D\\uDE00\"")? == "\"Aé😀\""
+}
+
+test "strings: unpaired UTF-16 surrogates rejected" {
+    let e1: JsonnetError = try {
+        let _ = eval_to_json("\"\\uD800\"")?
+        simple_error(.RuntimeError, "expected fail")
+    } catch { e => e }
+    assert e1.kind == .LexError
+
+    let e2: JsonnetError = try {
+        let _ = eval_to_json("\"\\uDC00\"")?
+        simple_error(.RuntimeError, "expected fail")
+    } catch { e => e }
+    assert e2.kind == .LexError
+}
+
+test "strings: verbatim @\"...\" and @'...'" {
+    assert eval_to_json("@\"c:\\path\\to\\file\"")? == "\"c:\\\\path\\\\to\\\\file\""
+    assert eval_to_json("@\"say \"\"hi\"\"\"")? == "\"say \\\"hi\\\"\""
+    assert eval_to_json("@'it''s \\raw\\n'")? == "\"it's \\\\raw\\\\n\""
+}
+
+test "strings: text blocks ||| and chomped |||-" {
+    let blk: str = "|||\n  line 1\n    indented\n\n  line 3\n|||"
+    assert eval_to_json(blk)? == "\"line 1\\n  indented\\n\\nline 3\\n\""
+
+    let chomped: str = "|||-\n  alpha\n  beta\n|||"
+    assert eval_to_json(chomped)? == "\"alpha\\nbeta\""
+
+    let leading_blank: str = "|||\n\n\tfirst\n\tsecond\n|||"
+    assert eval_to_json(leading_blank)? == "\"\\nfirst\\nsecond\\n\""
+}
+
+test "strings: malformed text block errors" {
+    let e1: JsonnetError = try {
+        let _ = eval_to_json("||| no newline\n  a\n|||")?
+        simple_error(.RuntimeError, "expected fail")
+    } catch { e => e }
+    assert e1.kind == .LexError
+
+    let e2: JsonnetError = try {
+        let _ = eval_to_json("|||\nno indent\n|||")?
+        simple_error(.RuntimeError, "expected fail")
+    } catch { e => e }
+    assert e2.kind == .LexError
+}
+
+test "numbers: decimal, fractional, scientific, invalid leading zero" {
+    assert eval_to_json("0")? == "0"
+    assert eval_to_json("42")? == "42"
+    assert eval_to_json("3.14")? == "3.14"
+    assert eval_to_json("1e3")? == "1000"
+    assert eval_to_json("2.5E-2")? == "0.025"
+
+    let e1: JsonnetError = try {
+        let _ = eval_to_json("01")?
+        simple_error(.RuntimeError, "expected fail")
+    } catch { e => e }
+    assert e1.kind == .LexError
+
+    let e2: JsonnetError = try {
+        let _ = eval_to_json("1.")?
+        simple_error(.RuntimeError, "expected fail")
+    } catch { e => e }
+    assert e2.kind == .LexError
+}
+
+test "operators: full Jsonnet precedence table" {
+    // Multiplicative > Additive > Shift > Rel/In > Eq > BitAnd > BitXor > BitOr > And > Or
+    assert eval_to_json("1 + 2 * 3")? == "7"
+    assert eval_to_json("(1 + 2) * 3")? == "9"
+    assert eval_to_json("1 + 2 << 2")? == "12"
+    assert eval_to_json("16 >> 1 + 1")? == "4"
+    assert eval_to_json("1 | 2 ^ 3 & 6")? == "1"
+    assert eval_to_json("true || false && false")? == "true"
+    assert eval_to_json("false && true || true")? == "true"
+    assert eval_to_json("1 + 2 == 3 && 4 < 5")? == "true"
+    assert eval_to_json("'a' in { a: 1 } == true")? == "true"
+    assert eval_to_json("-2 + 5")? == "3"
+    assert eval_to_json("~0")? == "-1"
+    assert eval_to_json("!false")? == "true"
+    assert eval_to_json("1 + if true then 2 else 10")? == "3"
+    assert eval_to_json("-if false then 1 else 5")? == "-5"
+}
+
+test "postfix: slices including [::step] and negative bounds" {
+    assert eval_to_json("[0, 1, 2, 3, 4][1:4]")? == "[1,2,3]"
+    assert eval_to_json("[0, 1, 2, 3, 4][:3]")? == "[0,1,2]"
+    assert eval_to_json("[0, 1, 2, 3, 4][2:]")? == "[2,3,4]"
+    assert eval_to_json("[0, 1, 2, 3, 4][:]")? == "[0,1,2,3,4]"
+    assert eval_to_json("[0, 1, 2, 3, 4][::2]")? == "[0,2,4]"
+    assert eval_to_json("[0, 1, 2, 3, 4][1::2]")? == "[1,3]"
+    assert eval_to_json("[0, 1, 2, 3, 4][-3:-1]")? == "[2,3]"
+    assert eval_to_json("'abcdef'[1:5:2]")? == "\"bd\""
+    assert eval_to_json("'héllo😀'[1:6]")? == "\"éllo😀\""
+}
+
+test "object extend shorthand e { ... }" {
+    assert eval_to_json("local base = { a: 1, b: 2 }; base { b: 20, c: self.a + self.b }")? == "{\"a\":1,\"b\":20,\"c\":21}"
+}
+
+test "parser depth guard rejects deeply nested input" {
+    let deep: str = ""
+    for _ in 0..160 {
+        deep.push("[")
+    }
+    deep.push("1")
+    for _ in 0..160 {
+        deep.push("]")
+    }
+    let err: JsonnetError = try {
+        let _ = eval_to_json(deep)?
+        simple_error(.RuntimeError, "expected depth error")
+    } catch { e => e }
+    assert err.kind == .DepthLimitExceeded
+}

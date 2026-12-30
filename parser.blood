@@ -1,0 +1,854 @@
+/// Recursive-descent + precedence-climbing Jsonnet parser with configurable depth guard.
+namespace jsonnet
+
+priv struct Parser {
+    priv tokens: Vec<Token>,
+    priv pos: u64,
+    priv depth: u64,
+    priv max_depth: u64,
+    priv file_id: u64,
+    priv file: str,
+    priv src: str,
+}
+
+/// Parse a Jsonnet source string into `pool`, returning the root `ExprId`.
+pub fn parse_into(
+    mut pool: AstPool,
+    src: str,
+    file: str,
+    max_depth: u64,
+) -> u64 fails { JsonnetError } {
+    let file_id: u64 = pool.add_file(file, src)
+    let tokens: Vec<Token> = lex(src, file_id, file)?
+    let p: Parser = Parser {
+        tokens: move tokens,
+        pos: 0,
+        depth: 0,
+        max_depth,
+        file_id,
+        file: file.clone(),
+        src: src.clone(),
+    }
+    let root: u64 = parse_expr(mut p, mut pool)?
+    let tok_kind: TokenKind = peek_kind(p)
+    if !(tok_kind is .Eof) {
+        let sp: Span = peek_span(p)
+        fail error_at(.ParseError, p.file, p.src, sp.offset, "unexpected trailing tokens")
+    }
+    root
+}
+
+/// Parse a standalone Jsonnet snippet into a fresh `(AstPool, ExprId)` with default depth 128.
+pub fn parse(src: str) -> (AstPool, u64) fails { JsonnetError } {
+    let pool: AstPool = AstPool.new()
+    let root: u64 = parse_into(mut pool, src, "<input>", 128)?
+    (move pool, root)
+}
+
+@inline
+priv fn peek_kind(p: Parser) -> TokenKind {
+    p.tokens[p.pos].kind
+}
+
+@inline
+priv fn peek_kind_at(p: Parser, offset: u64) -> TokenKind {
+    let idx: u64 = p.pos + offset
+    if idx < p.tokens.len() {
+        p.tokens[idx].kind
+    } else {
+        .Eof
+    }
+}
+
+@inline
+priv fn peek_span(p: Parser) -> Span {
+    p.tokens[p.pos].span
+}
+
+@inline
+priv fn advance(mut p: Parser) -> u64 {
+    let cur: u64 = p.pos
+    if p.pos + 1 < p.tokens.len() {
+        p.pos += 1
+    }
+    cur
+}
+
+priv fn expect(mut p: Parser, want: TokenKind, msg: str) -> Span fails { JsonnetError } {
+    let k: TokenKind = peek_kind(p)
+    let sp: Span = peek_span(p)
+    if k != want {
+        fail error_at(.ParseError, p.file, p.src, sp.offset, msg)
+    }
+    let _ = advance(mut p)
+    sp
+}
+
+priv fn expect_ident(mut p: Parser, msg: str) -> (str, Span) fails { JsonnetError } {
+    let k: TokenKind = peek_kind(p)
+    let sp: Span = peek_span(p)
+    if !(k is .Ident) {
+        fail error_at(.ParseError, p.file, p.src, sp.offset, msg)
+    }
+    let idx: u64 = advance(mut p)
+    (p.tokens[idx].text.clone(), sp)
+}
+
+priv fn enter_depth(mut p: Parser) fails { JsonnetError } {
+    p.depth += 1
+    if p.depth > p.max_depth {
+        let sp: Span = peek_span(p)
+        fail error_at(
+            .DepthLimitExceeded,
+            p.file,
+            p.src,
+            sp.offset,
+            "parser nesting depth exceeded limit (${p.max_depth})",
+        )
+    }
+}
+
+@inline
+priv fn leave_depth(mut p: Parser) {
+    if p.depth > 0 {
+        p.depth -= 1
+    }
+}
+
+/// Binary operator precedence table per Google Jsonnet specification (lowest = 1, highest = 10).
+priv fn binop_prec(k: TokenKind) -> Option<(BinOp, u64)> {
+    match k {
+        .PipePipe => .Some((.Or, 1)),
+        .AmpAmp => .Some((.And, 2)),
+        .Pipe => .Some((.BitOr, 3)),
+        .Caret => .Some((.BitXor, 4)),
+        .Amp => .Some((.BitAnd, 5)),
+        .EqEq => .Some((.Eq, 6)),
+        .BangEq => .Some((.Neq, 6)),
+        .Lt => .Some((.Lt, 7)),
+        .LtEq => .Some((.Le, 7)),
+        .Gt => .Some((.Gt, 7)),
+        .GtEq => .Some((.Ge, 7)),
+        .KwIn => .Some((.In, 7)),
+        .Shl => .Some((.Shl, 8)),
+        .Shr => .Some((.Shr, 8)),
+        .Plus => .Some((.Add, 9)),
+        .Minus => .Some((.Sub, 9)),
+        .Star => .Some((.Mul, 10)),
+        .Slash => .Some((.Div, 10)),
+        .Percent => .Some((.Mod, 10)),
+        _ => .None,
+    }
+}
+
+priv fn parse_expr(mut p: Parser, mut pool: AstPool) -> u64 fails { JsonnetError } {
+    enter_depth(mut p)?
+    let res: u64 = parse_binop(mut p, mut pool, 1) catch {
+        e => {
+            leave_depth(mut p)
+            fail e
+        }
+    }
+    leave_depth(mut p)
+    res
+}
+
+priv fn parse_binop(mut p: Parser, mut pool: AstPool, min_prec: u64) -> u64 fails { JsonnetError } {
+    let lhs: u64 = parse_unary_or_prefix(mut p, mut pool)?
+    while true {
+        let .Some((op, prec)) = binop_prec(peek_kind(p)) else {
+            break
+        }
+        if prec < min_prec {
+            break
+        }
+        let op_span: Span = peek_span(p)
+        let _ = advance(mut p)
+        // Special Jsonnet form: `expr in super`
+        if (op is .In) && (peek_kind(p) is .KwSuper) {
+            let _ = advance(mut p)
+            lhs = pool.push(Expr.InSuper { key: lhs }, op_span)
+            continue
+        }
+        let rhs: u64 = parse_binop(mut p, mut pool, prec + 1)?
+        lhs = pool.push(Expr.Binary { op, lhs, rhs }, op_span)
+    }
+    lhs
+}
+
+/// Parse prefix expressions (`local`, `if`, `function`, `assert`, `error`, `import*`),
+/// unary operators (`+`, `-`, `!`, `~`), or postfix expressions.
+priv fn parse_unary_or_prefix(mut p: Parser, mut pool: AstPool) -> u64 fails { JsonnetError } {
+    let k: TokenKind = peek_kind(p)
+    let sp: Span = peek_span(p)
+    match k {
+        .KwLocal => parse_local(mut p, mut pool)?,
+        .KwIf => parse_if(mut p, mut pool)?,
+        .KwFunction => parse_function(mut p, mut pool)?,
+        .KwAssert => parse_assert(mut p, mut pool)?,
+        .KwError => {
+            let _ = advance(mut p)
+            let inner: u64 = parse_expr(mut p, mut pool)?
+            pool.push(Expr.Error(inner), sp)
+        },
+        .KwImport => {
+            let _ = advance(mut p)
+            let path: str = expect_str_lit(mut p, "expected string literal after 'import'")?
+            pool.push(Expr.Import(move path), sp)
+        },
+        .KwImportStr => {
+            let _ = advance(mut p)
+            let path: str = expect_str_lit(mut p, "expected string literal after 'importstr'")?
+            pool.push(Expr.ImportStr(move path), sp)
+        },
+        .KwImportBin => {
+            let _ = advance(mut p)
+            let path: str = expect_str_lit(mut p, "expected string literal after 'importbin'")?
+            pool.push(Expr.ImportBin(move path), sp)
+        },
+        .Plus => {
+            let _ = advance(mut p)
+            enter_depth(mut p)?
+            let inner: u64 = parse_unary_or_prefix(mut p, mut pool) catch {
+                e => {
+                    leave_depth(mut p)
+                    fail e
+                }
+            }
+            leave_depth(mut p)
+            pool.push(Expr.Unary { op: .Plus, expr: inner }, sp)
+        },
+        .Minus => {
+            let _ = advance(mut p)
+            enter_depth(mut p)?
+            let inner: u64 = parse_unary_or_prefix(mut p, mut pool) catch {
+                e => {
+                    leave_depth(mut p)
+                    fail e
+                }
+            }
+            leave_depth(mut p)
+            pool.push(Expr.Unary { op: .Minus, expr: inner }, sp)
+        },
+        .Bang => {
+            let _ = advance(mut p)
+            enter_depth(mut p)?
+            let inner: u64 = parse_unary_or_prefix(mut p, mut pool) catch {
+                e => {
+                    leave_depth(mut p)
+                    fail e
+                }
+            }
+            leave_depth(mut p)
+            pool.push(Expr.Unary { op: .Not, expr: inner }, sp)
+        },
+        .Tilde => {
+            let _ = advance(mut p)
+            enter_depth(mut p)?
+            let inner: u64 = parse_unary_or_prefix(mut p, mut pool) catch {
+                e => {
+                    leave_depth(mut p)
+                    fail e
+                }
+            }
+            leave_depth(mut p)
+            pool.push(Expr.Unary { op: .BitNot, expr: inner }, sp)
+        },
+        _ => parse_postfix(mut p, mut pool)?,
+    }
+}
+
+priv fn expect_str_lit(mut p: Parser, msg: str) -> str fails { JsonnetError } {
+    let k: TokenKind = peek_kind(p)
+    let sp: Span = peek_span(p)
+    if !(k is .Str) {
+        fail error_at(.ParseError, p.file, p.src, sp.offset, msg)
+    }
+    let idx: u64 = advance(mut p)
+    p.tokens[idx].text.clone()
+}
+
+priv fn parse_local_bind(mut p: Parser, mut pool: AstPool) -> LocalBind fails { JsonnetError } {
+    let (name, sp) = expect_ident(mut p, "expected identifier in local binding")?
+    if peek_kind(p) is .LParen {
+        let params: Vec<Param> = parse_params(mut p, mut pool)?
+        let _ = expect(mut p, .Assign, "expected '=' in local function binding")?
+        let body: u64 = parse_expr(mut p, mut pool)?
+        let fn_expr: u64 = pool.push(Expr.Func { params: move params, body }, sp)
+        LocalBind { name: move name, expr: fn_expr, span: sp }
+    } else {
+        let _ = expect(mut p, .Assign, "expected '=' in local binding")?
+        let val_expr: u64 = parse_expr(mut p, mut pool)?
+        LocalBind { name: move name, expr: val_expr, span: sp }
+    }
+}
+
+priv fn parse_local(mut p: Parser, mut pool: AstPool) -> u64 fails { JsonnetError } {
+    let sp: Span = expect(mut p, .KwLocal, "expected 'local'")?
+    let binds: Vec<LocalBind> = []
+    while true {
+        let b: LocalBind = parse_local_bind(mut p, mut pool)?
+        binds.push(move b)
+        if peek_kind(p) is .Comma {
+            let _ = advance(mut p)
+        } else {
+            break
+        }
+    }
+    let _ = expect(mut p, .Semicolon, "expected ';' after local bindings")?
+    let body: u64 = parse_expr(mut p, mut pool)?
+    pool.push(Expr.Local { binds: move binds, body }, sp)
+}
+
+priv fn parse_if(mut p: Parser, mut pool: AstPool) -> u64 fails { JsonnetError } {
+    let sp: Span = expect(mut p, .KwIf, "expected 'if'")?
+    let cond: u64 = parse_expr(mut p, mut pool)?
+    let _ = expect(mut p, .KwThen, "expected 'then' after if condition")?
+    let then_branch: u64 = parse_expr(mut p, mut pool)?
+    let else_branch: Option<u64> = if peek_kind(p) is .KwElse {
+        let _ = advance(mut p)
+        let eb: u64 = parse_expr(mut p, mut pool)?
+        .Some(eb)
+    } else {
+        .None
+    }
+    pool.push(Expr.If { cond, then_branch, else_branch }, sp)
+}
+
+priv fn parse_params(mut p: Parser, mut pool: AstPool) -> Vec<Param> fails { JsonnetError } {
+    let _ = expect(mut p, .LParen, "expected '(' for parameter list")?
+    let params: Vec<Param> = []
+    let seen_names: Vec<str> = []
+    while !(peek_kind(p) is .RParen) {
+        let (name, sp) = expect_ident(mut p, "expected parameter name")?
+        for prev in seen_names {
+            if prev == name {
+                fail error_at(.ParseError, p.file, p.src, sp.offset, "duplicate parameter '$name'")
+            }
+        }
+        seen_names.push(name.clone())
+        let def: Option<u64> = if peek_kind(p) is .Assign {
+            let _ = advance(mut p)
+            let de: u64 = parse_expr(mut p, mut pool)?
+            .Some(de)
+        } else {
+            .None
+        }
+        params.push(Param { name: move name, default: def })
+        if peek_kind(p) is .Comma {
+            let _ = advance(mut p)
+        } else {
+            break
+        }
+    }
+    let _ = expect(mut p, .RParen, "expected ')' after parameter list")?
+    params
+}
+
+priv fn parse_function(mut p: Parser, mut pool: AstPool) -> u64 fails { JsonnetError } {
+    let sp: Span = expect(mut p, .KwFunction, "expected 'function'")?
+    let params: Vec<Param> = parse_params(mut p, mut pool)?
+    let body: u64 = parse_expr(mut p, mut pool)?
+    pool.push(Expr.Func { params: move params, body }, sp)
+}
+
+priv fn parse_assert(mut p: Parser, mut pool: AstPool) -> u64 fails { JsonnetError } {
+    let sp: Span = expect(mut p, .KwAssert, "expected 'assert'")?
+    let cond: u64 = parse_expr(mut p, mut pool)?
+    let msg: Option<u64> = if peek_kind(p) is .Colon {
+        let _ = advance(mut p)
+        let me: u64 = parse_expr(mut p, mut pool)?
+        .Some(me)
+    } else {
+        .None
+    }
+    let _ = expect(mut p, .Semicolon, "expected ';' after assert")?
+    let body: u64 = parse_expr(mut p, mut pool)?
+    pool.push(Expr.Assert { cond, msg, body }, sp)
+}
+
+priv fn parse_postfix(mut p: Parser, mut pool: AstPool) -> u64 fails { JsonnetError } {
+    let expr: u64 = parse_primary(mut p, mut pool)?
+    while true {
+        let k: TokenKind = peek_kind(p)
+        let sp: Span = peek_span(p)
+        if k is .Dot {
+            let _ = advance(mut p)
+            let (field, _) = expect_ident(mut p, "expected field identifier after '.'")?
+            // Desugar `super.field` directly when target is `Expr.SuperRef`
+            if pool.exprs[expr] is .SuperRef {
+                expr = pool.push(Expr.SuperField { field: move field }, sp)
+            } else {
+                expr = pool.push(Expr.FieldAccess { target: expr, field: move field }, sp)
+            }
+        } else if k is .LBracket {
+            let _ = advance(mut p)
+            expr = parse_index_or_slice(mut p, mut pool, expr, sp)?
+        } else if k is .LParen {
+            let args: Vec<Arg> = parse_args(mut p, mut pool)?
+            let tailstrict: bool = if peek_kind(p) is .KwTailstrict {
+                let _ = advance(mut p)
+                true
+            } else {
+                false
+            }
+            expr = pool.push(Expr.Apply { target: expr, args: move args, tailstrict }, sp)
+        } else if k is .LBrace {
+            // `expr { ... }` shorthand for `expr + { ... }`
+            let rhs: u64 = parse_object(mut p, mut pool)?
+            expr = pool.push(Expr.ObjExtend { lhs: expr, rhs }, sp)
+        } else {
+            break
+        }
+    }
+    expr
+}
+
+priv fn parse_index_or_slice(
+    mut p: Parser,
+    mut pool: AstPool,
+    target: u64,
+    sp: Span,
+) -> u64 fails { JsonnetError } {
+    // Handle `arr[::step]` or `arr[::]` where lexer produced Colon2
+    if peek_kind(p) is .Colon2 {
+        let _ = advance(mut p)
+        let step: Option<u64> = if peek_kind(p) is .RBracket {
+            .None
+        } else {
+            let se: u64 = parse_expr(mut p, mut pool)?
+            .Some(se)
+        }
+        let _ = expect(mut p, .RBracket, "expected ']' after slice")?
+        return pool.push(Expr.Slice { target, start: .None, end: .None, step }, sp)
+    }
+
+    // Handle `arr[:...]`
+    if peek_kind(p) is .Colon {
+        let _ = advance(mut p)
+        return parse_slice_after_first_colon(mut p, mut pool, target, .None, sp)?
+    }
+
+    // Parse first expression (either index or slice start)
+    let first: u64 = parse_expr(mut p, mut pool)?
+    if peek_kind(p) is .RBracket {
+        let _ = advance(mut p)
+        if pool.exprs[target] is .SuperRef {
+            return pool.push(Expr.SuperIndex { index: first }, sp)
+        }
+        return pool.push(Expr.Index { target, index: first }, sp)
+    }
+    if peek_kind(p) is .Colon2 {
+        let _ = advance(mut p)
+        let step: Option<u64> = if peek_kind(p) is .RBracket {
+            .None
+        } else {
+            let se: u64 = parse_expr(mut p, mut pool)?
+            .Some(se)
+        }
+        let _ = expect(mut p, .RBracket, "expected ']' after slice")?
+        return pool.push(Expr.Slice { target, start: .Some(first), end: .None, step }, sp)
+    }
+    if peek_kind(p) is .Colon {
+        let _ = advance(mut p)
+        return parse_slice_after_first_colon(mut p, mut pool, target, .Some(first), sp)?
+    }
+    let bad_sp: Span = peek_span(p)
+    fail error_at(.ParseError, p.file, p.src, bad_sp.offset, "expected ']' or ':' in index/slice")
+}
+
+priv fn parse_slice_after_first_colon(
+    mut p: Parser,
+    mut pool: AstPool,
+    target: u64,
+    start: Option<u64>,
+    sp: Span,
+) -> u64 fails { JsonnetError } {
+    if peek_kind(p) is .RBracket {
+        let _ = advance(mut p)
+        return pool.push(Expr.Slice { target, start, end: .None, step: .None }, sp)
+    }
+    let end: Option<u64> = if peek_kind(p) is .Colon {
+        .None
+    } else {
+        let ee: u64 = parse_expr(mut p, mut pool)?
+        .Some(ee)
+    }
+    let step: Option<u64> = if peek_kind(p) is .Colon {
+        let _ = advance(mut p)
+        if peek_kind(p) is .RBracket {
+            .None
+        } else {
+            let se: u64 = parse_expr(mut p, mut pool)?
+            .Some(se)
+        }
+    } else {
+        .None
+    }
+    let _ = expect(mut p, .RBracket, "expected ']' after slice")?
+    pool.push(Expr.Slice { target, start, end, step }, sp)
+}
+
+priv fn parse_args(mut p: Parser, mut pool: AstPool) -> Vec<Arg> fails { JsonnetError } {
+    let _ = expect(mut p, .LParen, "expected '('")?
+    let args: Vec<Arg> = []
+    let seen_named: bool = false
+    while !(peek_kind(p) is .RParen) {
+        if (peek_kind(p) is .Ident) && (peek_kind_at(p, 1) is .Assign) {
+            let (name, _) = expect_ident(mut p, "expected argument name")?
+            let _ = advance(mut p)
+            let expr: u64 = parse_expr(mut p, mut pool)?
+            args.push(Arg { name: .Some(move name), expr })
+            seen_named = true
+        } else {
+            if seen_named {
+                let sp: Span = peek_span(p)
+                fail error_at(.ParseError, p.file, p.src, sp.offset, "positional argument after named argument")
+            }
+            let expr: u64 = parse_expr(mut p, mut pool)?
+            args.push(Arg { name: .None, expr })
+        }
+        if peek_kind(p) is .Comma {
+            let _ = advance(mut p)
+        } else {
+            break
+        }
+    }
+    let _ = expect(mut p, .RParen, "expected ')' after argument list")?
+    args
+}
+
+priv fn parse_primary(mut p: Parser, mut pool: AstPool) -> u64 fails { JsonnetError } {
+    let k: TokenKind = peek_kind(p)
+    let sp: Span = peek_span(p)
+    match k {
+        .KwNull => {
+            let _ = advance(mut p)
+            pool.push(Expr.Null, sp)
+        },
+        .KwTrue => {
+            let _ = advance(mut p)
+            pool.push(Expr.Bool(true), sp)
+        },
+        .KwFalse => {
+            let _ = advance(mut p)
+            pool.push(Expr.Bool(false), sp)
+        },
+        .KwSelf => {
+            let _ = advance(mut p)
+            pool.push(Expr.SelfRef, sp)
+        },
+        .KwSuper => {
+            let _ = advance(mut p)
+            pool.push(Expr.SuperRef, sp)
+        },
+        .Dollar => {
+            let _ = advance(mut p)
+            pool.push(Expr.Dollar, sp)
+        },
+        .Number => {
+            let idx: u64 = advance(mut p)
+            let v: f64 = p.tokens[idx].num
+            pool.push(Expr.Num(v), sp)
+        },
+        .Str => {
+            let idx: u64 = advance(mut p)
+            let s: str = p.tokens[idx].text.clone()
+            pool.push(Expr.Str(move s), sp)
+        },
+        .Ident => {
+            let idx: u64 = advance(mut p)
+            let name: str = p.tokens[idx].text.clone()
+            pool.push(Expr.Var(move name), sp)
+        },
+        .LParen => {
+            let _ = advance(mut p)
+            let inner: u64 = parse_expr(mut p, mut pool)?
+            let _ = expect(mut p, .RParen, "expected ')'")?
+            inner
+        },
+        .LBracket => parse_array(mut p, mut pool)?,
+        .LBrace => parse_object(mut p, mut pool)?,
+        _ => fail error_at(.ParseError, p.file, p.src, sp.offset, "unexpected token in expression"),
+    }
+}
+
+priv fn parse_comp_specs(mut p: Parser, mut pool: AstPool) -> Vec<CompSpec> fails { JsonnetError } {
+    let specs: Vec<CompSpec> = []
+    // First spec must be `for`
+    let fsp: Span = expect(mut p, .KwFor, "expected 'for' in comprehension")?
+    let (var, _) = expect_ident(mut p, "expected loop variable name after 'for'")?
+    let _ = expect(mut p, .KwIn, "expected 'in' after comprehension variable")?
+    let iter: u64 = parse_expr(mut p, mut pool)?
+    specs.push(CompSpec.For { var: move var, iter, span: fsp })
+
+    while true {
+        let k: TokenKind = peek_kind(p)
+        if k is .KwFor {
+            let sp: Span = advance_span(mut p)
+            let (v2, _) = expect_ident(mut p, "expected loop variable name after 'for'")?
+            let _ = expect(mut p, .KwIn, "expected 'in' after comprehension variable")?
+            let it2: u64 = parse_expr(mut p, mut pool)?
+            specs.push(CompSpec.For { var: move v2, iter: it2, span: sp })
+        } else if k is .KwIf {
+            let sp: Span = advance_span(mut p)
+            let cond: u64 = parse_expr(mut p, mut pool)?
+            specs.push(CompSpec.If { cond, span: sp })
+        } else {
+            break
+        }
+    }
+    specs
+}
+
+@inline
+priv fn advance_span(mut p: Parser) -> Span {
+    let sp: Span = peek_span(p)
+    let _ = advance(mut p)
+    sp
+}
+
+priv fn parse_array(mut p: Parser, mut pool: AstPool) -> u64 fails { JsonnetError } {
+    let sp: Span = expect(mut p, .LBracket, "expected '['")?
+    if peek_kind(p) is .RBracket {
+        let _ = advance(mut p)
+        return pool.push(Expr.Arr([]), sp)
+    }
+
+    let first: u64 = parse_expr(mut p, mut pool)?
+    // Comprehension: `[expr for ...]` or `[expr, for ...]`
+    if peek_kind(p) is .KwFor {
+        let specs: Vec<CompSpec> = parse_comp_specs(mut p, mut pool)?
+        let _ = expect(mut p, .RBracket, "expected ']' after array comprehension")?
+        return pool.push(Expr.ArrComp { body: first, specs: move specs }, sp)
+    }
+    if (peek_kind(p) is .Comma) && (peek_kind_at(p, 1) is .KwFor) {
+        let _ = advance(mut p)
+        let specs: Vec<CompSpec> = parse_comp_specs(mut p, mut pool)?
+        let _ = expect(mut p, .RBracket, "expected ']' after array comprehension")?
+        return pool.push(Expr.ArrComp { body: first, specs: move specs }, sp)
+    }
+
+    let elems: Vec<u64> = [first]
+    while peek_kind(p) is .Comma {
+        let _ = advance(mut p)
+        if peek_kind(p) is .RBracket {
+            break
+        }
+        let e: u64 = parse_expr(mut p, mut pool)?
+        elems.push(e)
+    }
+    let _ = expect(mut p, .RBracket, "expected ']' after array elements")?
+    pool.push(Expr.Arr(move elems), sp)
+}
+
+priv fn parse_visibility(mut p: Parser) -> (bool, Visibility) fails { JsonnetError } {
+    let plus: bool = if peek_kind(p) is .Plus {
+        let _ = advance(mut p)
+        true
+    } else {
+        false
+    }
+    let k: TokenKind = peek_kind(p)
+    let sp: Span = peek_span(p)
+    let vis: Visibility = match k {
+        .Colon => {
+            let _ = advance(mut p)
+            .Default
+        },
+        .Colon2 => {
+            let _ = advance(mut p)
+            .Hidden
+        },
+        .Colon3 => {
+            let _ = advance(mut p)
+            .Visible
+        },
+        _ => fail error_at(.ParseError, p.file, p.src, sp.offset, "expected ':', '::', or ':::' in object field"),
+    }
+    (plus, vis)
+}
+
+priv fn parse_object(mut p: Parser, mut pool: AstPool) -> u64 fails { JsonnetError } {
+    let sp: Span = expect(mut p, .LBrace, "expected '{'")?
+    if peek_kind(p) is .RBrace {
+        let _ = advance(mut p)
+        return pool.push(Expr.Obj { members: [] }, sp)
+    }
+
+    // Collect leading members; detect object comprehension when `[key]: val ... for ...`
+    let members: Vec<ObjMember> = []
+    let leading_locals: Vec<LocalBind> = []
+    let only_locals_so_far: bool = true
+
+    while !(peek_kind(p) is .RBrace) {
+        let k: TokenKind = peek_kind(p)
+        let msp: Span = peek_span(p)
+
+        if k is .KwLocal {
+            let _ = advance(mut p)
+            let b: LocalBind = parse_local_bind(mut p, mut pool)?
+            if only_locals_so_far {
+                leading_locals.push(b.clone())
+            }
+            members.push(ObjMember.Local(move b))
+        } else if k is .KwAssert {
+            only_locals_so_far = false
+            let _ = advance(mut p)
+            let cond: u64 = parse_expr(mut p, mut pool)?
+            let msg: Option<u64> = if peek_kind(p) is .Colon {
+                let _ = advance(mut p)
+                let me: u64 = parse_expr(mut p, mut pool)?
+                .Some(me)
+            } else {
+                .None
+            }
+            members.push(ObjMember.Assert { cond, msg, span: msp })
+        } else {
+            // Field: Ident, Str, or `[expr]`
+            let is_computed: bool = k is .LBracket
+            let field_name: FieldName = if k is .Ident {
+                let idx: u64 = advance(mut p)
+                FieldName.Fixed(p.tokens[idx].text.clone())
+            } else if k is .Str {
+                let idx: u64 = advance(mut p)
+                FieldName.Fixed(p.tokens[idx].text.clone())
+            } else if k is .LBracket {
+                let _ = advance(mut p)
+                let ke: u64 = parse_expr(mut p, mut pool)?
+                let _ = expect(mut p, .RBracket, "expected ']' after computed field name")?
+                FieldName.Expr(ke)
+            } else {
+                fail error_at(.ParseError, p.file, p.src, msp.offset, "expected field name, 'local', or 'assert' in object")
+            }
+
+            // Optional method sugar: `foo(a, b=1): expr`
+            let method_params: Option<Vec<Param>> = if peek_kind(p) is .LParen {
+                let ps: Vec<Param> = parse_params(mut p, mut pool)?
+                .Some(move ps)
+            } else {
+                .None
+            }
+
+            let (plus, vis) = parse_visibility(mut p)?
+            if plus && method_params.is_some() {
+                fail error_at(.ParseError, p.file, p.src, msp.offset, "cannot use '+' on method field")
+            }
+
+            let val_raw: u64 = parse_expr(mut p, mut pool)?
+            let val_expr: u64 = match move method_params {
+                .Some(ps) => pool.push(Expr.Func { params: move ps, body: val_raw }, msp),
+                .None => val_raw,
+            }
+
+            // Check if this is an object comprehension:
+            // `{ (local ... ,)* [key]: val (, local ...)* [,] for ... }`
+            if only_locals_so_far && is_computed {
+                let key_id: u64 = match field_name {
+                    .Expr(ke) => ke,
+                    .Fixed(_) => 0,
+                }
+                if peek_kind(p) is .KwFor {
+                    let specs: Vec<CompSpec> = parse_comp_specs(mut p, mut pool)?
+                    let _ = expect(mut p, .RBrace, "expected '}' after object comprehension")?
+                    return pool.push(
+                        Expr.ObjComp {
+                            locals: move leading_locals,
+                            key: key_id,
+                            plus,
+                            vis,
+                            value: val_expr,
+                            specs: move specs,
+                            field_span: msp,
+                        },
+                        sp,
+                    )
+                }
+                // Check for `, for ...` or `, local ... , for ...`
+                if peek_kind(p) is .Comma {
+                    let next_k: TokenKind = peek_kind_at(p, 1)
+                    if next_k is .KwFor {
+                        let _ = advance(mut p)
+                        let specs: Vec<CompSpec> = parse_comp_specs(mut p, mut pool)?
+                        let _ = expect(mut p, .RBrace, "expected '}' after object comprehension")?
+                        return pool.push(
+                            Expr.ObjComp {
+                                locals: move leading_locals,
+                                key: key_id,
+                                plus,
+                                vis,
+                                value: val_expr,
+                                specs: move specs,
+                                field_span: msp,
+                            },
+                            sp,
+                        )
+                    }
+                    // Speculative scan if trailing locals precede `for`
+                    if next_k is .KwLocal {
+                        let saved_pos: u64 = p.pos
+                        let trailing_locals: Vec<LocalBind> = []
+                        let is_comp: bool = false
+                        while peek_kind(p) is .Comma {
+                            let _ = advance(mut p)
+                            if peek_kind(p) is .KwFor {
+                                is_comp = true
+                                break
+                            }
+                            if peek_kind(p) is .KwLocal {
+                                let _ = advance(mut p)
+                                let tb: LocalBind = parse_local_bind(mut p, mut pool)?
+                                trailing_locals.push(move tb)
+                                if peek_kind(p) is .KwFor {
+                                    is_comp = true
+                                    break
+                                }
+                            } else {
+                                break
+                            }
+                        }
+                        if is_comp {
+                            for tb in move trailing_locals {
+                                leading_locals.push(move tb)
+                            }
+                            let specs: Vec<CompSpec> = parse_comp_specs(mut p, mut pool)?
+                            let _ = expect(mut p, .RBrace, "expected '}' after object comprehension")?
+                            return pool.push(
+                                Expr.ObjComp {
+                                    locals: move leading_locals,
+                                    key: key_id,
+                                    plus,
+                                    vis,
+                                    value: val_expr,
+                                    specs: move specs,
+                                    field_span: msp,
+                                },
+                                sp,
+                            )
+                        }
+                        // Not a comprehension — rewind cleanly
+                        p.pos = saved_pos
+                    }
+                }
+            }
+
+            only_locals_so_far = false
+            members.push(ObjMember.Field {
+                name: move field_name,
+                plus,
+                vis,
+                expr: val_expr,
+                span: msp,
+            })
+        }
+
+        if peek_kind(p) is .Comma {
+            let _ = advance(mut p)
+        } else {
+            break
+        }
+    }
+
+    let _ = expect(mut p, .RBrace, "expected '}' after object members")?
+    pool.push(Expr.Obj { members: move members }, sp)
+}

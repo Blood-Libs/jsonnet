@@ -1,0 +1,287 @@
+/// Upstream `CertainLach/jrsonnet` conformance suite ports + `std.Tape` property tests.
+namespace jsonnet
+
+test "upstream jrsonnet: object_inheritance.jsonnet" {
+    let src: str = """
+        std.assertEqual({ a: self.b } + { b: 3 }, { a: 3, b: 3 }) &&
+        std.assertEqual(
+          {
+            name: 'Alice',
+            welcome: 'Hello ' + self.name + '!',
+          },
+          { name: 'Alice', welcome: 'Hello Alice!' },
+        ) &&
+        std.assertEqual(
+          {
+            name: 'Alice',
+            welcome: 'Hello ' + self.name + '!',
+          } + {
+            name: 'Bob',
+          }, { name: 'Bob', welcome: 'Hello Bob!' }
+        ) &&
+        true
+    """
+    assert eval_to_json(src)? == "true"
+}
+
+test "upstream jrsonnet: object_assertion.jsonnet" {
+    let pass_src: str = """
+        local outer1 = 'one';
+        local outer2 = 'two';
+        std.assertEqual({ assert 'a' in self : 'missing a' } + { a: 2 }, { a: 2 }) &&
+        std.assertEqual({
+          local member_local = outer1,
+          assert outer2 == 'two' : 'wrong outer2: ' + outer2,
+          result: member_local,
+        }.result, 'one') &&
+        true
+    """
+    assert eval_to_json(pass_src)? == "true"
+
+    let throw_src: str = """
+        {
+          _config: {
+            assert $.s3_credentials_eks_use_irsa || $.s3_credentials_vault_path != '' : 's3_credentials_vault_path must be specified',
+            overrides: {},
+          },
+          s3_credentials_eks_use_irsa: false,
+          s3_credentials_vault_path: '',
+          assert $._config.overrides == {},
+          internal_release_version: 'v1',
+        }.internal_release_version
+    """
+    let err: JsonnetError = try {
+        let _ = eval_to_json(throw_src)?
+        simple_error(.RuntimeError, "expected assertion failure")
+    } catch { e => e }
+    assert err.kind == .AssertFailed
+    assert err.message.contains("s3_credentials_vault_path must be specified")
+}
+
+test "upstream jrsonnet: object_locals, object_context, object_comp_self, object_super_standalone" {
+    let src: str = """
+        // object_locals.jsonnet
+        std.assertEqual({ local a = 3, b: a }, { b: 3 }) &&
+        std.assertEqual({ local a = 3, local c = a, b: c }, { b: 3 }) &&
+        std.assertEqual({ local a = function(b) { [b]: 4 }, test: a('test') }, { test: { test: 4 } }) &&
+        // object_context.jsonnet
+        std.assertEqual({ local me = self, a: 3, b: me.a }.b, 3) &&
+        std.assertEqual({ local me = self, a: 3, b(): me.a }.b(), 3) &&
+        // object_comp_self.jsonnet
+        std.assertEqual(std.objectFields({
+          a: {
+            [name]: name
+            for name in std.objectFields(self)
+          },
+          b: 2,
+          c: 3,
+        }.a), ['a', 'b', 'c']) &&
+        // object_super_standalone.jsonnet
+        std.assertEqual(({ a: 1, b: 2, c: 3 } + { fields: std.objectFields(super), d: 5 }).fields, ['a', 'b', 'c']) &&
+        true
+    """
+    assert eval_to_json(src)? == "true"
+}
+
+test "upstream jrsonnet: remove_key_oop.jsonnet" {
+    let src: str = """
+        std.assertEqual(std.objectRemoveKey({ foo: 1, bar: 2, baz:: 3 }, 'foo').baz, 3) &&
+        std.assertEqual(std.objectRemoveKey({ a: 1 } + { b: super.a }, 'a'), { b: 1 }) &&
+        std.assertEqual({ a: 1 } + std.objectRemoveKey({ b: super.a }, 'a'), { a: 1, b: 1 }) &&
+        std.assertEqual(local o1 = { b: super.a }; std.objectRemoveKey({ a: 1 } + o1, 'a'), { b: 1 }) &&
+        std.assertEqual(local o1 = { b: super.a }; { a: 1 } + std.objectRemoveKey(o1, 'a'), { a: 1, b: 1 }) &&
+        std.assertEqual(std.objectRemoveKey({ a: 1 } + { b:: super.a }, 'a'), {}) &&
+        std.assertEqual(std.objectRemoveKey({ a: 1 } + { b:: super.a }, 'a').b, 1) &&
+        std.assertEqual(({ a: 1 } + std.objectRemoveKey({ b:: super.a }, 'a')), { a: 1 }) &&
+        std.assertEqual(({ a: 1 } + std.objectRemoveKey({ b:: super.a }, 'a')).b, 1) &&
+        true
+    """
+    assert eval_to_json(src)? == "true"
+}
+
+test "upstream jrsonnet: object_comp.jsonnet, array_comp.jsonnet, function_args.jsonnet, local.jsonnet" {
+    let oc: str = "{ local t = 'a', ['h' + i + '_' + z]: if 'h' + (i - 1) + '_' + z in self then t + 1 else 0 + t for i in [1, 2, 3] for z in [2, 3, 4] if z != i }"
+    assert eval_to_json(oc)? == "{\"h1_2\":\"0a\",\"h1_3\":\"0a\",\"h1_4\":\"0a\",\"h2_3\":\"a1\",\"h2_4\":\"a1\",\"h3_2\":\"0a\",\"h3_4\":\"a1\"}"
+
+    let ac: str = "[[a, b] for a in [1, 2, 3] for b in [4, 5, 6]]"
+    assert eval_to_json(ac)? == "[[1,4],[1,5],[1,6],[2,4],[2,5],[2,6],[3,4],[3,5],[3,6]]"
+
+    let fa: str = """
+        std.assertEqual(local a = function(b, c=2) b + c; a(2), 4) &&
+        std.assertEqual(local a = function(b, c='Dear') b + c + d, d = 'World'; a('Hello'), 'HelloDearWorld') &&
+        std.assertEqual(local a = 2; local b = 3; a + b, 5) &&
+        std.assertEqual(local a = 1, b = a + 1; a + b, 3) &&
+        std.assertEqual(local a = 1; local a = 2; a, 2) &&
+        true
+    """
+    assert eval_to_json(fa)? == "true"
+}
+
+test "upstream jrsonnet: rounding.jsonnet, string_concat, builtin_ascii/base64/chars/count/join/member, comp captures" {
+    let rounding: str = """
+        std.assertEqual("%.0g" % 1.0, "1") &&
+        std.assertEqual("%.0g" % 0.0, "0") &&
+        std.assertEqual("%.0g" % 0.1, "0.1") &&
+        std.assertEqual("%#.0g" % 1.0, "1.") &&
+        std.assertEqual("%.1g" % 9.9, "1e+01") &&
+        std.assertEqual("%.2g" % 99.9, "1e+02") &&
+        std.assertEqual("%.0e" % 9.5e10, "1e+11") &&
+        std.assertEqual("%.1e" % 9.99, "1.0e+01") &&
+        std.assertEqual("%.0g" % 0.00012, "0.0001") &&
+        true
+    """
+    assert eval_to_json(rounding)? == "true"
+
+    let suite_misc: str = """
+        // string_concat.jsonnet
+        std.assertEqual('Hello' + 'World', 'HelloWorld') &&
+        std.assertEqual('Hello' * 3, 'HelloHelloHello') &&
+        std.assertEqual('Hello' + 'World' * 3, 'HelloWorldWorldWorld') &&
+        // builtin_ascii.jsonnet
+        std.assertEqual(std.asciiUpper('aBc😀'), 'ABC😀') &&
+        std.assertEqual(std.asciiLower('aBc😀'), 'abc😀') &&
+        // builtin_base64.jsonnet
+        std.assertEqual(std.base64('test'), 'dGVzdA==') &&
+        // builtin_chars.jsonnet
+        std.assertEqual({ c: std.codepoint('😎'), l: std.length('😎') }, { c: 128526, l: 1 }) &&
+        // builtin_count.jsonnet
+        std.assertEqual(std.count([], ''), 0) &&
+        std.assertEqual(std.count(['a', 'b', 'a'], 'd'), 0) &&
+        std.assertEqual(std.count(['a', 'b', 'a'], 'a'), 2) &&
+        // builtin_join.jsonnet
+        std.assertEqual(std.join([0, 0], [[1, 2], [3, 4], [5, 6]]), [1, 2, 0, 0, 3, 4, 0, 0, 5, 6]) &&
+        std.assertEqual(std.join(',', ['1', '2', '3', '4']), '1,2,3,4') &&
+        std.assertEqual(std.join(',', ['1', null, '2', null, '3']), '1,2,3') &&
+        // builtin_member.jsonnet
+        !std.member('', '') &&
+        std.member('abc', 'a') &&
+        !std.member('abc', 'd') &&
+        !std.member([], '') &&
+        std.member(['a', 'b', 'c'], 'a') &&
+        !std.member(['a', 'b', 'c'], 'd') &&
+        // comp_eager_array_body_capture & comp_if_with_multiple_captures
+        std.assertEqual([[v] for v in ['a', 'b']], [['a'], ['b']]) &&
+        std.assertEqual(std.flattenArrays([[{ x: v }] for v in ['a', 'b']]), [{ x: 'a' }, { x: 'b' }]) &&
+        std.assertEqual(
+            local features = { gc: 'serialgc', libc: 'musl' };
+            local order = ['gc', 'libc', 'missing'];
+            [features[f] for f in order if std.objectHas(features, f)],
+            ['serialgc', 'musl']
+        ) &&
+        true
+    """
+    assert eval_to_json(suite_misc)? == "true"
+}
+
+test "realworld: Kubernetes-style mixin composition and pretty JSON" {
+    let k8s: str = """
+        local deployment(name, image, replicas=1) = {
+            apiVersion: 'apps/v1',
+            kind: 'Deployment',
+            metadata: { name: name, labels: { app: name } },
+            spec: {
+                replicas: replicas,
+                template: {
+                    metadata: { labels: $.metadata.labels },
+                    spec: {
+                        containers: [{ name: name, image: image }],
+                    },
+                },
+            },
+        };
+        local withEnv(envObj) = {
+            spec+: {
+                template+: {
+                    spec+: {
+                        containers: [
+                            c + { env: [{ name: k, value: envObj[k] } for k in std.objectFields(envObj)] }
+                            for c in super.containers
+                        ],
+                    },
+                },
+            },
+        };
+        deployment('api', 'ghcr.io/org/api:1.2', replicas=3) + withEnv({ LOG_LEVEL: 'info', PORT: '8080' })
+    """
+    let val: Value = eval(k8s)?
+    assert val.get_view("kind") is .Some(.Str("Deployment"))
+    let pretty: str = eval_to_json_pretty(k8s, 2)?
+    assert pretty.contains("\"replicas\": 3")
+    assert pretty.contains("\"LOG_LEVEL\"")
+}
+
+test "property: JSON round-trip via parseJson(manifestJsonMinified(v)) == v" (seed: u64, mut t: std.Tape) {
+    let a: i64 = t.pick(200).to_i64() - 100i64
+    let b: i64 = t.pick(200).to_i64() - 100i64
+    let flag: bool = t.pick(2) == 1
+    let flag_s: str = if flag { "true" } else { "false" }
+    let src: str = "local v = { a: $a, b: [$b, $flag_s, null, 'txt_$a'] }; std.parseJson(std.manifestJsonMinified(v)) == v"
+    assert eval_to_json(src)? == "true"
+}
+
+test "property: object inheritance associativity (A + B) + C == A + (B + C)" (seed: u64, mut t: std.Tape) {
+    let x1: u64 = t.pick(50)
+    let x2: u64 = t.pick(50)
+    let y1: u64 = t.pick(50)
+    let z1: u64 = t.pick(50)
+    let src: str = """
+        local A = { x: $x1, y: $y1, s: self.x + self.y };
+        local B = { x: $x2, z: super.x + $z1 };
+        local C = { y+: 10, w: super.z * 2 };
+        ((A + B) + C) == (A + (B + C))
+    """
+    assert eval_to_json(src)? == "true"
+}
+
+test "property: set algebra laws (union, inter, diff, member)" (seed: u64, mut t: std.Tape) {
+    let n1: u64 = t.pick(6)
+    let n2: u64 = t.pick(6)
+    let arr1: str = "["
+    for i in 0..n1 {
+        if i > 0 { arr1.push(",") }
+        std.text.push_u64(mut arr1, t.pick(12))
+    }
+    arr1.push("]")
+    let arr2: str = "["
+    for i in 0..n2 {
+        if i > 0 { arr2.push(",") }
+        std.text.push_u64(mut arr2, t.pick(12))
+    }
+    arr2.push("]")
+
+    let src: str = """
+        local A = std.set($arr1);
+        local B = std.set($arr2);
+        local U = std.setUnion(A, B);
+        local I = std.setInter(A, B);
+        local D = std.setDiff(A, B);
+        std.setUnion(D, I) == A &&
+        std.setInter(D, B) == [] &&
+        std.all([std.setMember(x, U) for x in A]) &&
+        std.all([std.setMember(x, U) for x in B]) &&
+        std.length(U) == std.length(A) + std.length(B) - std.length(I)
+    """
+    assert eval_to_json(src)? == "true"
+}
+
+test "property: parser and evaluator never trap on arbitrary fuzz inputs" (seed: u64, mut t: std.Tape) {
+    let alphabet: str = "abcdefghijklmnopqrstuvwxyz0123456789{}[]():;,.+-*/%\"'@|# \n\t=!<>?&~$"
+    let len: u64 = t.pick(40)
+    let s: str = ""
+    for _ in 0..len {
+        let idx: u64 = t.pick(alphabet.len())
+        let b: u8 = alphabet.byte(idx)
+        if b < 128u8 {
+            s.push_byte(b)
+        }
+    }
+    let lim: EvalLimits = EvalLimits { max_parse_depth: 32, max_stack: 32, max_steps: 2000 }
+    let vm: Vm = Vm.with_limits(lim)
+    let ok: bool = try {
+        let _ = vm.eval_to_json(s)?
+        true
+    } catch {
+        JsonnetError { .. } => true
+    }
+    assert ok
+}

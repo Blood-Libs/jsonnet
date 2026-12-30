@@ -1,0 +1,970 @@
+/// Jsonnet manifestation formatters: JSON (minified, manifest, std, toString),
+/// YAML (doc & stream), INI, TOML, Python, XML JsonML, and string escapers.
+namespace jsonnet
+
+/// JSON manifestation style.
+@derive(Copy, Eq, Show)
+pub enum JsonMode {
+    /// Minified JSON (`[]`, `{}`, `,`, `:`).
+    Minify,
+    /// Pretty JSON with `[ ]` / `{ }` for empty containers (`eval_to_json_pretty`).
+    Manifest,
+    /// `std.manifestJson` / `std.manifestJsonEx` (`[\n\n]` / `{\n\n}` for empty containers).
+    Std,
+    /// `std.toString` / `str + val` (single-line with `, ` and `: `, `[ ]` / `{ }`).
+    ToString,
+}
+
+/// Convert any Jsonnet `Val` to its `std.toString` string representation.
+pub fn val_to_string(mut vm: Vm, v: Val, span: Span) -> str fails { JsonnetError } {
+    match v {
+        .Str(s) => s.clone(),
+        other => manifest_json(mut vm, other, .ToString, "", "\n", ": ", span)?,
+    }
+}
+
+/// Manifest `v` to JSON according to `mode`, `indent`, `newline`, and `key_val_sep`.
+pub fn manifest_json(
+    mut vm: Vm,
+    v: Val,
+    mode: JsonMode,
+    indent: str,
+    newline: str,
+    key_val_sep: str,
+    span: Span,
+) -> str fails { JsonnetError } {
+    let out: str = ""
+    let cur_pad: str = ""
+    manifest_json_buf(mut vm, v, mode, indent, newline, key_val_sep, mut cur_pad, mut out, span)?
+    out
+}
+
+priv fn manifest_json_buf(
+    mut vm: Vm,
+    v: Val,
+    mode: JsonMode,
+    indent: str,
+    newline: str,
+    key_val_sep: str,
+    mut cur_pad: str,
+    mut out: str,
+    span: Span,
+) fails { JsonnetError } {
+    vm.enter_stack(span)?
+    let res: () = manifest_json_buf_inner(mut vm, v, mode, indent, newline, key_val_sep, mut cur_pad, mut out, span) catch {
+        e => {
+            vm.leave_stack()
+            fail e
+        }
+    }
+    vm.leave_stack()
+    res
+}
+
+priv fn manifest_json_buf_inner(
+    mut vm: Vm,
+    v: Val,
+    mode: JsonMode,
+    indent: str,
+    newline: str,
+    key_val_sep: str,
+    mut cur_pad: str,
+    mut out: str,
+    span: Span,
+) fails { JsonnetError } {
+    match v {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Num(n) => {
+            if !n.is_finite() {
+                fail vm.make_error(.ManifestError, span, "cannot manifest non-finite number")
+            }
+            push_jsonnet_num(mut out, n)
+        },
+        .Str(s) => push_escaped_json_str(mut out, s),
+        .Arr(aid) => {
+            let thunks: Vec<u64> = vm.arrays[aid].clone()
+            let n: u64 = thunks.len()
+            out.push("[")
+            let prev_pad: str = cur_pad.clone()
+            cur_pad.push(indent)
+            for i in 0..n {
+                let item: Val = force_thunk(mut vm, thunks[i])?
+                if i > 0 {
+                    out.push(",")
+                }
+                match mode {
+                    .Manifest | .Std => {
+                        out.push(newline)
+                        out.push(cur_pad)
+                    },
+                    .ToString => {
+                        if i > 0 {
+                            out.push(" ")
+                        }
+                    },
+                    .Minify => {},
+                }
+                manifest_json_buf(mut vm, item, mode, indent, newline, key_val_sep, mut cur_pad, mut out, span)?
+            }
+            cur_pad = move prev_pad
+            match mode {
+                .Manifest => {
+                    if n == 0 {
+                        out.push(" ")
+                    } else {
+                        out.push(newline)
+                        out.push(cur_pad)
+                    }
+                },
+                .ToString => {
+                    if n == 0 {
+                        out.push(" ")
+                    }
+                },
+                .Std => {
+                    if n == 0 {
+                        out.push(newline)
+                    }
+                    out.push(newline)
+                    out.push(cur_pad)
+                },
+                .Minify => {},
+            }
+            out.push("]")
+        },
+        .Obj(oid) => {
+            run_obj_assertions(mut vm, oid)?
+            let keys: Vec<str> = obj_field_names(vm, oid, false)
+            let n: u64 = keys.len()
+            out.push("{")
+            let prev_pad: str = cur_pad.clone()
+            cur_pad.push(indent)
+            for i in 0..n {
+                let k = keys[i]
+                let fv: Val = obj_get_field(mut vm, oid, k, span)?
+                if i > 0 {
+                    out.push(",")
+                }
+                match mode {
+                    .Manifest | .Std => {
+                        out.push(newline)
+                        out.push(cur_pad)
+                    },
+                    .ToString => {
+                        if i > 0 {
+                            out.push(" ")
+                        }
+                    },
+                    .Minify => {},
+                }
+                push_escaped_json_str(mut out, k)
+                out.push(key_val_sep)
+                manifest_json_buf(mut vm, fv, mode, indent, newline, key_val_sep, mut cur_pad, mut out, span)?
+            }
+            cur_pad = move prev_pad
+            match mode {
+                .Manifest => {
+                    if n == 0 {
+                        out.push(" ")
+                    } else {
+                        out.push(newline)
+                        out.push(cur_pad)
+                    }
+                },
+                .ToString => {
+                    if n == 0 {
+                        out.push(" ")
+                    }
+                },
+                .Std => {
+                    if n == 0 {
+                        out.push(newline)
+                    }
+                    out.push(newline)
+                    out.push(cur_pad)
+                },
+                .Minify => {},
+            }
+            out.push("}")
+        },
+        .Func(_) => fail vm.make_error(.ManifestError, span, "couldn't manifest function"),
+    }
+}
+
+// --- YAML Manifest ---
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let ab: [u8] = a
+    let bb: [u8] = b
+    for i in 0..ab.len {
+        let ca: u8 = if ab[i] >= 'A' && ab[i] <= 'Z' { ab[i] + 32u8 } else { ab[i] }
+        let cb: u8 = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32u8 } else { bb[i] }
+        if ca != cb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn yaml_bare_safe(key: str) -> bool {
+    if key.is_empty() {
+        return false
+    }
+    // Check allowed bare characters
+    let bytes: [u8] = key
+    for b in bytes {
+        let ok: bool = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+            || b == '/'
+        if !ok {
+            return false
+        }
+    }
+    // Reserved YAML words
+    if eq_ascii_ci(key, "true") || eq_ascii_ci(key, "false")
+        || eq_ascii_ci(key, "yes") || eq_ascii_ci(key, "no")
+        || eq_ascii_ci(key, "on") || eq_ascii_ci(key, "off")
+        || eq_ascii_ci(key, "y") || eq_ascii_ci(key, "n")
+        || eq_ascii_ci(key, "null") || eq_ascii_ci(key, ".nan")
+        || eq_ascii_ci(key, ".inf") || eq_ascii_ci(key, "+.inf")
+        || eq_ascii_ci(key, "-.inf") || key == "-" || key == "---"
+    {
+        return false
+    }
+    // Reject dates/ints/floats/binary/hex patterns matching jrsonnet bare_safe
+    let all_date: bool = true
+    let all_int: bool = true
+    let all_bin: bool = true
+    let all_flt: bool = true
+    let all_hex: bool = true
+    let dashes: u64 = 0
+    let dots: u64 = 0
+    let es: u64 = 0
+    for b in bytes {
+        let is_d: bool = b >= '0' && b <= '9'
+        if b == '-' { dashes += 1 }
+        if b == '.' { dots += 1 }
+        if b == 'e' || b == 'E' { es += 1 }
+        if !(is_d || b == '-') { all_date = false }
+        if !(is_d || b == '-' || b == '_') { all_int = false }
+        if !(is_d || b == '-' || b == '_' || b == 'b' || b == 'B') { all_bin = false }
+        if !(is_d || b == '-' || b == '_' || b == 'e' || b == 'E' || b == '.') { all_flt = false }
+        let is_hex_ch: bool = is_d || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !(is_hex_ch || b == '-' || b == '_' || b == 'x' || b == 'X') { all_hex = false }
+    }
+    if all_date && dashes == 2 { return false }
+    if all_int && dashes < 2 { return false }
+    if all_bin && bytes.len > 2 && (key.starts_with("0b") || key.starts_with("-0b")) { return false }
+    if all_flt && es < 2 && dashes < 3 && dots <= 1 { return false }
+    if all_hex && bytes.len >= 3 && dashes < 2 && (key.starts_with("0x") || key.starts_with("-0x")) {
+        return false
+    }
+    true
+}
+
+/// Configuration options for YAML manifestation (`manifest_yaml_doc` / `manifest_yaml_stream`).
+@derive(Copy, Eq, Show)
+pub struct YamlOptions {
+    pub indent_array_in_object: bool = false,
+    pub quote_keys: bool = true,
+    pub quote_values: bool = true,
+    pub c_document_end: bool = true,
+}
+
+/// Manifest `v` as a YAML document (`std.manifestYamlDoc`).
+pub fn manifest_yaml_doc(
+    mut vm: Vm,
+    v: Val,
+    opts: YamlOptions,
+    span: Span,
+) -> str fails { JsonnetError } {
+    let out: str = ""
+    let cur_pad: str = ""
+    manifest_yaml_buf(mut vm, v, opts.indent_array_in_object, opts.quote_keys, opts.quote_values, mut cur_pad, mut out, span)?
+    out
+}
+
+/// Manifest an array of values as a multi-document YAML stream (`std.manifestYamlStream`).
+pub fn manifest_yaml_stream(
+    mut vm: Vm,
+    v: Val,
+    opts: YamlOptions,
+    span: Span,
+) -> str fails { JsonnetError } {
+    let .Arr(aid) = v else {
+        fail vm.make_error(.TypeError, span, "manifestYamlStream expects an array, got ${v.type_name()}")
+    }
+    let thunks: Vec<u64> = vm.arrays[aid].clone()
+    let out: str = ""
+    for tid in thunks {
+        let item: Val = force_thunk(mut vm, tid)?
+        out.push("---\n")
+        let cur_pad: str = ""
+        manifest_yaml_buf(mut vm, item, opts.indent_array_in_object, opts.quote_keys, true, mut cur_pad, mut out, span)?
+        out.push("\n")
+    }
+    if opts.c_document_end {
+        out.push("...\n")
+    }
+    out
+}
+
+priv fn manifest_yaml_buf(
+    mut vm: Vm,
+    v: Val,
+    indent_arr: bool,
+    quote_keys: bool,
+    quote_values: bool,
+    mut cur_pad: str,
+    mut out: str,
+    span: Span,
+) fails { JsonnetError } {
+    vm.enter_stack(span)?
+    let res: () = manifest_yaml_buf_inner(mut vm, v, indent_arr, quote_keys, quote_values, mut cur_pad, mut out, span) catch {
+        e => {
+            vm.leave_stack()
+            fail e
+        }
+    }
+    vm.leave_stack()
+    res
+}
+
+priv fn manifest_yaml_buf_inner(
+    mut vm: Vm,
+    v: Val,
+    indent_arr: bool,
+    quote_keys: bool,
+    quote_values: bool,
+    mut cur_pad: str,
+    mut out: str,
+    span: Span,
+) fails { JsonnetError } {
+    let arr_pad: str = if indent_arr { "  " } else { "" }
+    match v {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Num(n) => {
+            if !n.is_finite() {
+                fail vm.make_error(.ManifestError, span, "cannot manifest non-finite number")
+            }
+            push_jsonnet_num(mut out, n)
+        },
+        .Str(s) => {
+            if s.is_empty() {
+                out.push("\"\"")
+            } else if s.ends_with("\n") {
+                let body: str = s[0..s.len() - 1].clone()
+                out.push("|")
+                let parts: Vec<str> = body.split("\n")
+                for line in parts {
+                    out.push("\n")
+                    out.push(cur_pad)
+                    out.push("  ")
+                    out.push(line)
+                }
+            } else if s.contains("\n") {
+                out.push("|-")
+                let parts: Vec<str> = s.split("\n")
+                for line in parts {
+                    out.push("\n")
+                    out.push(cur_pad)
+                    out.push("  ")
+                    out.push(line)
+                }
+            } else if !quote_values && yaml_bare_safe(s) {
+                out.push(s)
+            } else {
+                push_escaped_json_str(mut out, s)
+            }
+        },
+        .Arr(aid) => {
+            let thunks: Vec<u64> = vm.arrays[aid].clone()
+            let n: u64 = thunks.len()
+            if n == 0 {
+                out.push("[]")
+                return
+            }
+            for i in 0..n {
+                let item: Val = force_thunk(mut vm, thunks[i])?
+                if i > 0 {
+                    out.push("\n")
+                    out.push(cur_pad)
+                }
+                out.push("-")
+                let is_nonempty_arr: bool = match item {
+                    .Arr(sub_a) => !vm.arrays[sub_a].is_empty(),
+                    _ => false,
+                }
+                let is_nonempty_obj: bool = match item {
+                    .Obj(sub_o) => !obj_field_names(vm, sub_o, false).is_empty(),
+                    _ => false,
+                }
+                if is_nonempty_arr {
+                    out.push("\n")
+                    out.push(cur_pad)
+                    out.push("  ")
+                } else {
+                    out.push(" ")
+                }
+                let prev_pad: str = cur_pad.clone()
+                if is_nonempty_arr || is_nonempty_obj {
+                    cur_pad.push("  ")
+                }
+                manifest_yaml_buf(mut vm, item, indent_arr, quote_keys, quote_values, mut cur_pad, mut out, span)?
+                cur_pad = move prev_pad
+            }
+        },
+        .Obj(oid) => {
+            run_obj_assertions(mut vm, oid)?
+            let keys: Vec<str> = obj_field_names(vm, oid, false)
+            let n: u64 = keys.len()
+            if n == 0 {
+                out.push("{}")
+                return
+            }
+            for i in 0..n {
+                let k = keys[i]
+                let fv: Val = obj_get_field(mut vm, oid, k, span)?
+                if i > 0 {
+                    out.push("\n")
+                    out.push(cur_pad)
+                }
+                if !quote_keys && yaml_bare_safe(k) {
+                    out.push(k)
+                } else {
+                    push_escaped_json_str(mut out, k)
+                }
+                out.push(":")
+                let prev_pad: str = cur_pad.clone()
+                let is_nonempty_arr: bool = match fv {
+                    .Arr(sub_a) => !vm.arrays[sub_a].is_empty(),
+                    _ => false,
+                }
+                let is_nonempty_obj: bool = match fv {
+                    .Obj(sub_o) => !obj_field_names(vm, sub_o, false).is_empty(),
+                    _ => false,
+                }
+                if is_nonempty_arr {
+                    out.push("\n")
+                    out.push(cur_pad)
+                    out.push(arr_pad)
+                    cur_pad.push(arr_pad)
+                } else if is_nonempty_obj {
+                    out.push("\n")
+                    out.push(cur_pad)
+                    out.push("  ")
+                    cur_pad.push("  ")
+                } else {
+                    out.push(" ")
+                }
+                manifest_yaml_buf(mut vm, fv, indent_arr, quote_keys, quote_values, mut cur_pad, mut out, span)?
+                cur_pad = move prev_pad
+            }
+        },
+        .Func(_) => fail vm.make_error(.ManifestError, span, "couldn't manifest function"),
+    }
+}
+
+// --- INI Manifest ---
+
+priv fn manifest_ini_body(mut vm: Vm, oid: u64, mut out: str, span: Span) fails { JsonnetError } {
+    run_obj_assertions(mut vm, oid)?
+    let keys: Vec<str> = obj_field_names(vm, oid, false)
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if i > 0 || !out.is_empty() {
+            out.push("\n")
+        }
+        let fv: Val = obj_get_field(mut vm, oid, k, span)?
+        match fv {
+            .Arr(aid) => {
+                let thunks: Vec<u64> = vm.arrays[aid].clone()
+                for j in 0..thunks.len() {
+                    if j > 0 {
+                        out.push("\n")
+                    }
+                    let elem: Val = force_thunk(mut vm, thunks[j])?
+                    let s: str = val_to_string(mut vm, elem, span)?
+                    out.push(k)
+                    out.push(" = ")
+                    out.push(s)
+                }
+            },
+            other => {
+                let s: str = val_to_string(mut vm, other, span)?
+                out.push(k)
+                out.push(" = ")
+                out.push(s)
+            },
+        }
+    }
+}
+
+/// Manifest `{ main?: {...}, sections: { name: {...} } }` to INI format (`std.manifestIni`).
+pub fn manifest_ini(mut vm: Vm, v: Val, span: Span) -> str fails { JsonnetError } {
+    let .Obj(oid) = v else {
+        fail vm.make_error(.TypeError, span, "manifestIni expects an object, got ${v.type_name()}")
+    }
+    run_obj_assertions(mut vm, oid)?
+    let out: str = ""
+    if obj_has_field(vm, oid, "main", false) {
+        let main_val: Val = obj_get_field(mut vm, oid, "main", span)?
+        let .Obj(main_oid) = main_val else {
+            fail vm.make_error(.TypeError, span, "manifestIni 'main' must be an object")
+        }
+        manifest_ini_body(mut vm, main_oid, mut out, span)?
+    }
+    if obj_has_field(vm, oid, "sections", false) {
+        let sec_val: Val = obj_get_field(mut vm, oid, "sections", span)?
+        let .Obj(sec_oid) = sec_val else {
+            fail vm.make_error(.TypeError, span, "manifestIni 'sections' must be an object")
+        }
+        run_obj_assertions(mut vm, sec_oid)?
+        let sec_names: Vec<str> = obj_field_names(vm, sec_oid, false)
+        for i in 0..sec_names.len() {
+            let sname = sec_names[i]
+            let body_val: Val = obj_get_field(mut vm, sec_oid, sname, span)?
+            let .Obj(body_oid) = body_val else {
+                fail vm.make_error(.TypeError, span, "manifestIni section '$sname' must be an object")
+            }
+            if i > 0 || !out.is_empty() {
+                out.push("\n")
+            }
+            out.push("[")
+            out.push(sname)
+            out.push("]")
+            manifest_ini_body(mut vm, body_oid, mut out, span)?
+        }
+    }
+    out.push("\n")
+    out
+}
+
+// --- TOML Manifest ---
+
+priv fn toml_bare_allowed(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let bytes: [u8] = s
+    for b in bytes {
+        let ok: bool = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_toml_key(mut out: str, key: str) {
+    if toml_bare_allowed(key) {
+        out.push(key)
+    } else {
+        push_escaped_json_str(mut out, key)
+    }
+}
+
+priv fn toml_is_section(mut vm: Vm, v: Val) -> bool fails { JsonnetError } {
+    match v {
+        .Obj(_) => true,
+        .Arr(aid) => {
+            let thunks: Vec<u64> = vm.arrays[aid].clone()
+            if thunks.is_empty() {
+                return false
+            }
+            for tid in thunks {
+                let elem: Val = force_thunk(mut vm, tid)?
+                if !(elem is .Obj(_)) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn manifest_toml_val(
+    mut vm: Vm,
+    v: Val,
+    inline_mode: bool,
+    indent: str,
+    cur_pad: str,
+    mut out: str,
+    span: Span,
+) fails { JsonnetError } {
+    vm.enter_stack(span)?
+    let res: () = manifest_toml_val_inner(mut vm, v, inline_mode, indent, cur_pad, mut out, span) catch {
+        e => {
+            vm.leave_stack()
+            fail e
+        }
+    }
+    vm.leave_stack()
+    res
+}
+
+priv fn manifest_toml_val_inner(
+    mut vm: Vm,
+    v: Val,
+    inline_mode: bool,
+    indent: str,
+    cur_pad: str,
+    mut out: str,
+    span: Span,
+) fails { JsonnetError } {
+    match v {
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Str(s) => push_escaped_json_str(mut out, s),
+        .Num(n) => {
+            if !n.is_finite() {
+                fail vm.make_error(.ManifestError, span, "cannot manifest non-finite number to TOML")
+            }
+            push_jsonnet_num(mut out, n)
+        },
+        .Arr(aid) => {
+            let thunks: Vec<u64> = vm.arrays[aid].clone()
+            out.push("[")
+            for i in 0..thunks.len() {
+                let elem: Val = force_thunk(mut vm, thunks[i])?
+                if i > 0 {
+                    out.push(",")
+                }
+                if inline_mode {
+                    out.push(" ")
+                } else {
+                    out.push("\n")
+                    out.push(cur_pad)
+                    out.push(indent)
+                }
+                manifest_toml_val(mut vm, elem, true, indent, "", mut out, span)?
+            }
+            if !thunks.is_empty() {
+                if inline_mode {
+                    out.push(" ")
+                } else {
+                    out.push("\n")
+                    out.push(cur_pad)
+                }
+            }
+            out.push("]")
+        },
+        .Obj(oid) => {
+            run_obj_assertions(mut vm, oid)?
+            let keys: Vec<str> = obj_field_names(vm, oid, false)
+            out.push("{")
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let fv: Val = obj_get_field(mut vm, oid, k, span)?
+                if i > 0 {
+                    out.push(",")
+                }
+                out.push(" ")
+                push_toml_key(mut out, k)
+                out.push(" = ")
+                manifest_toml_val(mut vm, fv, true, indent, "", mut out, span)?
+            }
+            if !keys.is_empty() {
+                out.push(" ")
+            }
+            out.push("}")
+        },
+        .Null => fail vm.make_error(.ManifestError, span, "tried to manifest null to TOML"),
+        .Func(_) => fail vm.make_error(.ManifestError, span, "tried to manifest function to TOML"),
+    }
+}
+
+priv fn manifest_toml_table_body(
+    mut vm: Vm,
+    oid: u64,
+    mut path: Vec<str>,
+    indent: str,
+    mut cur_pad: str,
+    mut out: str,
+    span: Span,
+) fails { JsonnetError } {
+    run_obj_assertions(mut vm, oid)?
+    let keys: Vec<str> = obj_field_names(vm, oid, false)
+    let sections: Vec<(str, Val)> = []
+    let first: bool = true
+    for k in move keys {
+        let fv: Val = obj_get_field(mut vm, oid, k, span)?
+        if toml_is_section(mut vm, fv)? {
+            sections.push((move k, move fv))
+        } else {
+            if !first {
+                out.push("\n")
+            }
+            first = false
+            out.push(cur_pad)
+            push_toml_key(mut out, k)
+            out.push(" = ")
+            manifest_toml_val(mut vm, fv, false, indent, cur_pad, mut out, span)?
+        }
+    }
+    for sec in move sections {
+        if !first {
+            out.push("\n\n")
+        }
+        first = false
+        path.push(sec.0.clone())
+        match sec.1 {
+            .Obj(sub_oid) => {
+                out.push(cur_pad)
+                out.push("[")
+                for i in 0..path.len() {
+                    if i > 0 { out.push(".") }
+                    push_toml_key(mut out, path[i])
+                }
+                out.push("]")
+                let sub_keys: Vec<str> = obj_field_names(vm, sub_oid, false)
+                if !sub_keys.is_empty() {
+                    out.push("\n")
+                    let prev_pad: str = cur_pad.clone()
+                    cur_pad.push(indent)
+                    manifest_toml_table_body(mut vm, sub_oid, mut path, indent, mut cur_pad, mut out, span)?
+                    cur_pad = move prev_pad
+                }
+            },
+            .Arr(sub_aid) => {
+                let header: str = cur_pad.clone()
+                header.push("[[")
+                for i in 0..path.len() {
+                    if i > 0 { header.push(".") }
+                    push_toml_key(mut header, path[i])
+                }
+                header.push("]]")
+                let thunks: Vec<u64> = vm.arrays[sub_aid].clone()
+                let prev_pad: str = cur_pad.clone()
+                cur_pad.push(indent)
+                for i in 0..thunks.len() {
+                    if i > 0 {
+                        out.push("\n\n")
+                    }
+                    out.push(header)
+                    let elem: Val = force_thunk(mut vm, thunks[i])?
+                    if elem is .Obj(eoid) {
+                        let ekeys: Vec<str> = obj_field_names(vm, eoid, false)
+                        if !ekeys.is_empty() {
+                            out.push("\n")
+                            manifest_toml_table_body(mut vm, eoid, mut path, indent, mut cur_pad, mut out, span)?
+                        }
+                    }
+                }
+                cur_pad = move prev_pad
+            },
+            _ => {},
+        }
+        if !path.is_empty() {
+            path.truncate(path.len() - 1)
+        }
+    }
+}
+
+/// Manifest an object to TOML (`std.manifestToml` / `std.manifestTomlEx`).
+pub fn manifest_toml_ex(mut vm: Vm, v: Val, indent: str, span: Span) -> str fails { JsonnetError } {
+    let .Obj(oid) = v else {
+        fail vm.make_error(.TypeError, span, "manifestTomlEx expects an object, got ${v.type_name()}")
+    }
+    let out: str = ""
+    let path: Vec<str> = []
+    let cur_pad: str = ""
+    manifest_toml_table_body(mut vm, oid, mut path, indent, mut cur_pad, mut out, span)?
+    out
+}
+
+// --- Python Manifest ---
+
+/// Manifest a value to Python literal syntax (`std.manifestPython`).
+pub fn manifest_python(mut vm: Vm, v: Val, span: Span) -> str fails { JsonnetError } {
+    let out: str = ""
+    manifest_python_buf(mut vm, v, mut out, span)?
+    out
+}
+
+priv fn manifest_python_buf(mut vm: Vm, v: Val, mut out: str, span: Span) fails { JsonnetError } {
+    vm.enter_stack(span)?
+    let res: () = manifest_python_buf_inner(mut vm, v, mut out, span) catch {
+        e => {
+            vm.leave_stack()
+            fail e
+        }
+    }
+    vm.leave_stack()
+    res
+}
+
+priv fn manifest_python_buf_inner(mut vm: Vm, v: Val, mut out: str, span: Span) fails { JsonnetError } {
+    match v {
+        .Null => out.push("None"),
+        .Bool(b) => out.push(if b { "True" } else { "False" }),
+        .Num(n) => push_jsonnet_num(mut out, n),
+        .Str(s) => push_escaped_json_str(mut out, s),
+        .Arr(aid) => {
+            let thunks: Vec<u64> = vm.arrays[aid].clone()
+            out.push("[")
+            for i in 0..thunks.len() {
+                if i > 0 { out.push(", ") }
+                let elem: Val = force_thunk(mut vm, thunks[i])?
+                manifest_python_buf(mut vm, elem, mut out, span)?
+            }
+            out.push("]")
+        },
+        .Obj(oid) => {
+            run_obj_assertions(mut vm, oid)?
+            let keys: Vec<str> = obj_field_names(vm, oid, false)
+            out.push("{")
+            for i in 0..keys.len() {
+                if i > 0 { out.push(", ") }
+                let k = keys[i]
+                let fv: Val = obj_get_field(mut vm, oid, k, span)?
+                push_escaped_json_str(mut out, k)
+                out.push(": ")
+                manifest_python_buf(mut vm, fv, mut out, span)?
+            }
+            out.push("}")
+        },
+        .Func(_) => fail vm.make_error(.ManifestError, span, "couldn't manifest function to Python"),
+    }
+}
+
+/// Manifest an object as Python variable assignments (`std.manifestPythonVars`).
+pub fn manifest_python_vars(mut vm: Vm, v: Val, span: Span) -> str fails { JsonnetError } {
+    let .Obj(oid) = v else {
+        fail vm.make_error(.TypeError, span, "manifestPythonVars expects an object, got ${v.type_name()}")
+    }
+    run_obj_assertions(mut vm, oid)?
+    let keys: Vec<str> = obj_field_names(vm, oid, false)
+    let out: str = ""
+    for k in keys {
+        let fv: Val = obj_get_field(mut vm, oid, k, span)?
+        out.push(k)
+        out.push(" = ")
+        manifest_python_buf(mut vm, fv, mut out, span)?
+        out.push("\n")
+    }
+    out
+}
+
+// --- XML JsonML Manifest & Escapers ---
+
+/// Escape a string for single-quoted Bash shell usage (`std.escapeStringBash`).
+pub fn escape_string_bash(s: str) -> str {
+    let out: str = "'"
+    out.push(s.replace("'", "'\"'\"'"))
+    out.push("'")
+    out
+}
+
+/// Escape `$` as `$$` (`std.escapeStringDollars`).
+pub fn escape_string_dollars(s: str) -> str {
+    s.replace("$", "$$")
+}
+
+/// Escape XML special characters (`std.escapeStringXML`).
+pub fn escape_string_xml(s: str) -> str {
+    let out: str = ""
+    let bytes: [u8] = s
+    let n: u64 = bytes.len
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == '<' {
+            out.push("&lt;")
+            i += 1
+        } else if b == '>' {
+            out.push("&gt;")
+            i += 1
+        } else if b == '&' {
+            out.push("&amp;")
+            i += 1
+        } else if b == '"' {
+            out.push("&quot;")
+            i += 1
+        } else if b == '\'' {
+            out.push("&apos;")
+            i += 1
+        } else {
+            let start: u64 = i
+            i += 1
+            while i < n {
+                let c: u8 = bytes[i]
+                if c == '<' || c == '>' || c == '&' || c == '"' || c == '\'' {
+                    break
+                }
+                i += 1
+            }
+            out.push(s[start..i])
+        }
+    }
+    out
+}
+
+/// Manifest a JsonML value (`["tag", {attr: val}, children...]`) to XML (`std.manifestXmlJsonml`).
+pub fn manifest_xml_jsonml(mut vm: Vm, v: Val, span: Span) -> str fails { JsonnetError } {
+    let out: str = ""
+    manifest_xml_buf(mut vm, v, mut out, span)?
+    out
+}
+
+priv fn manifest_xml_buf(mut vm: Vm, v: Val, mut out: str, span: Span) fails { JsonnetError } {
+    match v {
+        .Str(s) => out.push(s),
+        .Arr(aid) => {
+            let thunks: Vec<u64> = vm.arrays[aid].clone()
+            if thunks.is_empty() {
+                fail vm.make_error(.ManifestError, span, "JsonML element array must not be empty")
+            }
+            let tag_v: Val = force_thunk(mut vm, thunks[0])?
+            let .Str(tag) = tag_v else {
+                fail vm.make_error(.TypeError, span, "JsonML tag name must be a string")
+            }
+            out.push("<")
+            out.push(tag)
+            let child_start: u64 = 1
+            if thunks.len() > 1 {
+                let second: Val = force_thunk(mut vm, thunks[1])?
+                if second is .Obj(attr_oid) {
+                    run_obj_assertions(mut vm, attr_oid)?
+                    let akeys: Vec<str> = obj_field_names(vm, attr_oid, false)
+                    for ak in akeys {
+                        let av: Val = obj_get_field(mut vm, attr_oid, ak, span)?
+                        let as_str: str = val_to_string(mut vm, av, span)?
+                        out.push(" ")
+                        out.push(ak)
+                        out.push("=\"")
+                        out.push(as_str)
+                        out.push("\"")
+                    }
+                    child_start = 2
+                }
+            }
+            if child_start >= thunks.len() {
+                out.push("/>")
+            } else {
+                out.push(">")
+                for i in child_start..thunks.len() {
+                    let ch: Val = force_thunk(mut vm, thunks[i])?
+                    manifest_xml_buf(mut vm, ch, mut out, span)?
+                }
+                out.push("</")
+                out.push(tag)
+                out.push(">")
+            }
+        },
+        other => fail vm.make_error(.TypeError, span, "JsonML node must be string or array, got ${other.type_name()}"),
+    }
+}
