@@ -129,10 +129,56 @@ pub fn Value.equals(a: Value, b: Value) -> bool {
     }
 }
 
+/// Fast lexicographic string comparison with inline first-byte short-circuit.
+@inline
+pub fn fast_str_cmp(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if !ab.is_empty() && !bb.is_empty() {
+        let a0: u8 = ab[0]
+        let b0: u8 = bb[0]
+        if a0 != b0 {
+            return if a0 < b0 { Ordering.Less } else { Ordering.Greater }
+        }
+    }
+    std.text.cmp(a, b)
+}
+
+/// Fast zero-alloc signed integer push into `str`.
+priv fn push_i64_decimal(mut out: str, v: i64) {
+    let x: u64 = if v < 0i64 {
+        out.push_byte('-')
+        (-v).to_u64()
+    } else {
+        v.to_u64()
+    }
+    if x < 10u64 {
+        out.push_byte(('0' + x.to_u8()) & 127u8)
+        return
+    }
+    let buf: [u8; 20] = [0u8; 20]
+    let len: u64 = 0u64
+    while x > 0u64 {
+        let q: u64 = x / 10u64
+        let rem: u8 = (x - q * 10u64).to_u8()
+        buf[len] = ('0' + rem) & 127u8
+        len += 1u64
+        x = q
+    }
+    while len > 0u64 {
+        len -= 1u64
+        out.push_byte(buf[len] & 127u8)
+    }
+}
+
 /// Append a finite Jsonnet number formatted canonically (no `.0` on integers, `-0.0` as `0`).
 pub fn push_jsonnet_num(mut out: str, n: f64) {
     if n == 0.0 {
-        out.push("0")
+        out.push_byte('0')
+        return
+    }
+    if n >= -999999999999999.0 && n <= 999999999999999.0 && n.trunc() == n {
+        push_i64_decimal(mut out, n.to_i64())
         return
     }
     std.text.push_f64_shortest_compact(mut out, n)
@@ -147,10 +193,26 @@ pub fn format_jsonnet_num(n: f64) -> str {
 
 /// Append `s` as an RFC 8259 / Jsonnet JSON double-quoted string literal into `out`.
 pub fn push_escaped_json_str(mut out: str, s: str) {
-    out.push("\"")
+    out.push_byte('"')
     let bytes: [u8] = s
     let n: u64 = bytes.len
     let i: u64 = 0
+    while i < n {
+        let c: u8 = bytes[i]
+        if c >= 0x20u8 && c != '"' && c != '\\' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i == n {
+        out.push(s)
+        out.push_byte('"')
+        return
+    }
+    if i > 0 {
+        out.push(s[0..i])
+    }
     while i < n {
         let b: u8 = bytes[i]
         if b == '"' {
@@ -180,7 +242,6 @@ pub fn push_escaped_json_str(mut out: str, s: str) {
             out.push_byte(std.enc.hex_digit_lower((b & 0x0Fu8).to_u64()) & 127u8)
             i += 1
         } else {
-            // Fast span of UTF-8 bytes needing no escaping (all bytes >= 0x20 and != '"'/'\\')
             let start: u64 = i
             i += 1
             while i < n {
@@ -193,7 +254,7 @@ pub fn push_escaped_json_str(mut out: str, s: str) {
             out.push(s[start..i])
         }
     }
-    out.push("\"")
+    out.push_byte('"')
 }
 
 /// Escape `s` as a JSON string literal (`std.escapeStringJson`).

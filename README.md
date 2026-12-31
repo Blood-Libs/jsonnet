@@ -1,7 +1,7 @@
 # jsonnet
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/jsonnet@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/jsonnet@v0.2.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Pure Blood `v0.0.26` implementation of the **Google Jsonnet** data templating language — complete lexer, recursive-descent/precedence-climbing parser, arena-indexed lazy evaluator with prototype object inheritance, virtual in-memory `import`/`importstr`/`importbin`, external variables (`extVar`/`extCode`), Top-Level Arguments (`tlaVar`/`tlaCode`), multi-format manifestors, and **151 `std.*` built-in functions** (plus `std.pi` and `std.thisFile`).
@@ -14,7 +14,7 @@ Pure Blood `v0.0.26` implementation of the **Google Jsonnet** data templating la
 ## Installation
 
 ```sh
-blood pkg add github:Blood-Libs/jsonnet@v0.1.0
+blood pkg add github:Blood-Libs/jsonnet@v0.2.0
 ```
 
 ## Quick Start

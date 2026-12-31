@@ -303,6 +303,28 @@ pub fn builtin_param_names(bid: BuiltinId) -> Vec<str> {
     }
 }
 
+/// Exact parameter count of every `std.*` builtin without allocating `Vec<str>`.
+@inline
+pub fn builtin_arity(bid: BuiltinId) -> u64 {
+    match bid {
+        .ManifestJsonEx | .ManifestYamlStream | .Slice | .Get => 4,
+        .Clamp | .Substr | .StrReplace | .SplitLimit | .SplitLimitR
+        | .ManifestYamlDoc | .FilterMap | .Foldl | .Foldr
+        | .SetMember | .SetUnion | .SetInter | .SetDiff
+        | .MinArray | .MaxArray | .ObjectHasEx => 3,
+        .Equals | .PrimitiveEquals | .AssertEqual | .Trace | .Xor | .Xnor
+        | .Atan2 | .Hypot | .Max | .Min | .Mod | .Modulo | .Pow | .Avg
+        | .Format | .StartsWith | .EndsWith | .Split | .Join | .FindSubstr | .EqualsIgnoreCase
+        | .StripChars | .LstripChars | .RstripChars | .ResolvePath
+        | .ManifestTomlEx | .DecodeUtf8 | .Base64Decode
+        | .MakeArray | .Range | .Map | .MapWithIndex | .Filter | .FlatMap
+        | .Sort | .Uniq | .Set
+        | .Member | .Count | .Contains | .Remove | .Find | .RemoveAt | .Repeat
+        | .ObjectFieldsEx | .ObjectHas | .ObjectHasAll | .ObjectRemoveKey | .MapWithKey | .MergePatch => 2,
+        _ => 1,
+    }
+}
+
 /// Bind positional and named argument thunks into slots matching `param_names`.
 priv fn bind_builtin_args(
     vm: Vm,
@@ -323,12 +345,12 @@ priv fn bind_builtin_args(
         slots[i] = .Some(pos_thunks[i])
     }
     for pair in move named_thunks {
-        let found: Option<u64> = .None
-        for i in 0..n {
+        let found: Option<u64> = for i in 0..n {
             if param_names[i] == pair.0 {
-                found = .Some(i)
-                break
+                break .Some(i)
             }
+        } else {
+            .None
         }
         let .Some(idx) = found else {
             fail vm.make_error(.RuntimeError, span, "builtin has no parameter named '${pair.0}'")
@@ -422,11 +444,12 @@ priv fn opt_keyf(mut vm: Vm, slots: [Option<u64>], idx: u64, span: Span) -> Opti
 priv fn eval_keyf(mut vm: Vm, keyf: Option<u64>, tid: u64, span: Span) -> Val fails { JsonnetError } {
     match keyf {
         .None => force_thunk(mut vm, tid)?,
-        .Some(fid) => call_func_thunks(mut vm, fid, [tid], [], false, span)?,
+        .Some(fid) => call_func_1(mut vm, fid, tid, false, span)?,
     }
 }
 
-/// Stable O(N log N) merge sort over `(thunk_id, key_val)` pairs using `val_compare`.
+/// Stable sort over `(thunk_id, key_val)` pairs using `val_compare`
+/// (in-place insertion sort for small arrays <= 16, merge sort above).
 priv fn merge_sort_keyed(
     mut vm: Vm,
     move items: Vec<(u64, Val)>,
@@ -434,6 +457,21 @@ priv fn merge_sort_keyed(
 ) -> Vec<(u64, Val)> fails { JsonnetError } {
     let n: u64 = items.len()
     if n <= 1 {
+        return items
+    }
+    if n <= 16 {
+        for i in 1..n {
+            let j: u64 = i
+            while j > 0 {
+                let ord: Ordering = val_compare(mut vm, items[j - 1].1, items[j].1, span)?
+                if ord is .Greater {
+                    items.swap(j - 1, j)
+                    j -= 1
+                } else {
+                    break
+                }
+            }
+        }
         return items
     }
     let mid: u64 = n / 2
@@ -455,7 +493,7 @@ priv fn merge_sort_keyed(
     let li: u64 = 0
     let ri: u64 = 0
     while li < sl.len() && ri < sr.len() {
-        let ord: Ordering = val_compare(mut vm, sl[li].1.clone(), sr[ri].1.clone(), span)?
+        let ord: Ordering = val_compare(mut vm, sl[li].1, sr[ri].1, span)?
         if ord is .Greater {
             merged.push(sr[ri].clone())
             ri += 1
@@ -582,8 +620,9 @@ priv fn extract_char_set(mut vm: Vm, v: Val, span: Span) -> Vec<u32> fails { Jso
             }
         },
         .Arr(aid) => {
-            let thunks: Vec<u64> = vm.arrays[aid].clone()
-            for tid in thunks {
+            let n: u64 = vm.arrays[aid].len()
+            for i in 0..n {
+                let tid: u64 = vm.arrays[aid][i]
                 let ev: Val = force_thunk(mut vm, tid)?
                 let s: str = expect_str(vm, ev, span, "stripChars")?
                 for ch: u32 in s.chars() {
@@ -636,15 +675,16 @@ priv fn val_to_byte_vec(mut vm: Vm, v: Val, span: Span, ctx: str) -> Vec<u8> fai
             bytes.to_vec()
         },
         .Arr(aid) => {
-            let thunks: Vec<u64> = vm.arrays[aid].clone()
-            let out: Vec<u8> = Vec.with_capacity(thunks.len())
-            for tid in thunks {
+            let n: u64 = vm.arrays[aid].len()
+            let out: Vec<u8> = Vec.with_capacity(n)
+            for i in 0..n {
+                let tid: u64 = vm.arrays[aid][i]
                 let ev: Val = force_thunk(mut vm, tid)?
-                let n: f64 = expect_num(vm, ev, span, ctx)?
-                if n < 0.0 || n > 255.0 || n.trunc() != n {
-                    fail vm.make_error(.RuntimeError, span, "$ctx byte value out of range 0..255: ${format_jsonnet_num(n)}")
+                let num: f64 = expect_num(vm, ev, span, ctx)?
+                if num < 0.0 || num > 255.0 || num.trunc() != num {
+                    fail vm.make_error(.RuntimeError, span, "$ctx byte value out of range 0..255: ${format_jsonnet_num(num)}")
                 }
-                out.push(n.to_u8())
+                out.push(num.to_u8())
             }
             out
         },
@@ -676,9 +716,10 @@ priv fn eval_prune(mut vm: Vm, v: Val, span: Span) -> Val fails { JsonnetError }
 priv fn eval_prune_inner(mut vm: Vm, v: Val, span: Span) -> Val fails { JsonnetError } {
     match v {
         .Arr(aid) => {
-            let thunks: Vec<u64> = vm.arrays[aid].clone()
+            let n: u64 = vm.arrays[aid].len()
             let out: Vec<Val> = []
-            for tid in thunks {
+            for i in 0..n {
+                let tid: u64 = vm.arrays[aid][i]
                 let elem: Val = force_thunk(mut vm, tid)?
                 let pruned: Val = eval_prune(mut vm, elem, span)?
                 if is_pruned_content(vm, pruned) {
@@ -690,6 +731,26 @@ priv fn eval_prune_inner(mut vm: Vm, v: Val, span: Span) -> Val fails { JsonnetE
         .Obj(oid) => {
             run_obj_assertions(mut vm, oid)?
             let keys: Vec<str> = obj_field_names(vm, oid, false)
+            if keys.len() <= 16u64 {
+                let small: Vec<(str, FieldDef)> = Vec.with_capacity(keys.len())
+                for k in move keys {
+                    let fv: Val = obj_get_field(mut vm, oid, k, span)?
+                    let pruned: Val = eval_prune(mut vm, fv, span)?
+                    if is_pruned_content(vm, pruned) {
+                        small.push((
+                            move k,
+                            FieldDef {
+                                source: .Const(move pruned),
+                                plus: false,
+                                vis: .Default,
+                                span,
+                            },
+                        ))
+                    }
+                }
+                let lid: u64 = alloc_small_layer(mut vm, 0u64, .None, [], [], move small)
+                return Val.Obj(vm.alloc_obj([lid], .None))
+            }
             let order: Vec<str> = []
             let fields: std.SecureMap<str, FieldDef> = new_smap(vm.sip_key)
             for k in move keys {
@@ -749,6 +810,8 @@ priv fn eval_merge_patch_inner(mut vm: Vm, target: Val, patch: Val, span: Span) 
         _ => .None,
     }
 
+    let small: Vec<(str, FieldDef)> = []
+    let spilled: bool = false
     let order: Vec<str> = []
     let fields: std.SecureMap<str, FieldDef> = new_smap(vm.sip_key)
 
@@ -758,16 +821,27 @@ priv fn eval_merge_patch_inner(mut vm: Vm, target: Val, patch: Val, span: Span) 
         for k in move tkeys {
             if !obj_has_field(vm, patch_oid, k, false) {
                 let tv: Val = obj_get_field(mut vm, toid, k, span)?
-                order.push(k.clone())
-                fields.insert(
-                    move k,
-                    FieldDef {
-                        source: .Const(move tv),
-                        plus: false,
-                        vis: .Default,
-                        span,
-                    },
-                )
+                let fd: FieldDef = FieldDef {
+                    source: .Const(move tv),
+                    plus: false,
+                    vis: .Default,
+                    span,
+                }
+                if !spilled && small.len() < 16u64 {
+                    small.push((move k, move fd))
+                } else {
+                    if !spilled {
+                        spilled = true
+                        for si in 0u64..small.len() {
+                            let ok: str = small[si].0.clone()
+                            order.push(ok.clone())
+                            fields.insert(move ok, small[si].1.clone())
+                        }
+                        small.clear()
+                    }
+                    order.push(k.clone())
+                    fields.insert(move k, move fd)
+                }
             }
         }
     }
@@ -784,52 +858,55 @@ priv fn eval_merge_patch_inner(mut vm: Vm, target: Val, patch: Val, span: Span) 
                 if obj_has_field(vm, toid, k, false) {
                     let tv: Val = obj_get_field(mut vm, toid, k, span)?
                     eval_merge_patch(mut vm, tv, pv, span)?
+                } else if pv is .Obj(_) {
+                    eval_merge_patch(mut vm, Val.Null, pv, span)?
                 } else {
-                    let empty_lid: u64 = vm.alloc_layer(LayerData.Fields {
-                        env: 0,
-                        outer_root: .None,
-                        locals: [],
-                        asserts: [],
-                        field_order: [],
-                        fields: new_smap(vm.sip_key),
-                    })
-                    let empty_obj: Val = Val.Obj(vm.alloc_obj([empty_lid], .None))
-                    eval_merge_patch(mut vm, empty_obj, pv, span)?
+                    pv
                 }
             },
             .None => {
-                let empty_lid: u64 = vm.alloc_layer(LayerData.Fields {
-                    env: 0,
-                    outer_root: .None,
-                    locals: [],
-                    asserts: [],
-                    field_order: [],
-                    fields: new_smap(vm.sip_key),
-                })
-                let empty_obj: Val = Val.Obj(vm.alloc_obj([empty_lid], .None))
-                eval_merge_patch(mut vm, empty_obj, pv, span)?
+                if pv is .Obj(_) {
+                    eval_merge_patch(mut vm, Val.Null, pv, span)?
+                } else {
+                    pv
+                }
             },
         }
-        order.push(k.clone())
-        fields.insert(
-            move k,
-            FieldDef {
-                source: .Const(move merged),
-                plus: false,
-                vis: .Default,
-                span,
-            },
-        )
+        let fd: FieldDef = FieldDef {
+            source: .Const(move merged),
+            plus: false,
+            vis: .Default,
+            span,
+        }
+        if !spilled && small.len() < 16u64 {
+            small.push((move k, move fd))
+        } else {
+            if !spilled {
+                spilled = true
+                for si in 0u64..small.len() {
+                    let ok: str = small[si].0.clone()
+                    order.push(ok.clone())
+                    fields.insert(move ok, small[si].1.clone())
+                }
+                small.clear()
+            }
+            order.push(k.clone())
+            fields.insert(move k, move fd)
+        }
     }
 
-    let lid: u64 = vm.alloc_layer(LayerData.Fields {
-        env: 0,
-        outer_root: .None,
-        locals: [],
-        asserts: [],
-        field_order: move order,
-        fields: move fields,
-    })
+    let lid: u64 = if !spilled {
+        alloc_small_layer(mut vm, 0u64, .None, [], [], move small)
+    } else {
+        vm.alloc_layer(LayerData.Fields {
+            env: 0,
+            outer_root: .None,
+            locals: [],
+            asserts: [],
+            field_order: move order,
+            fields: move fields,
+        })
+    }
     Val.Obj(vm.alloc_obj([lid], .None))
 }
 
@@ -837,8 +914,9 @@ priv fn deep_join_buf(mut vm: Vm, v: Val, mut out: str, span: Span) fails { Json
     match v {
         .Str(s) => out.push(s),
         .Arr(aid) => {
-            let thunks: Vec<u64> = vm.arrays[aid].clone()
-            for tid in thunks {
+            let n: u64 = vm.arrays[aid].len()
+            for i in 0..n {
+                let tid: u64 = vm.arrays[aid][i]
                 let elem: Val = force_thunk(mut vm, tid)?
                 deep_join_buf(mut vm, elem, mut out, span)?
             }
@@ -850,14 +928,31 @@ priv fn deep_join_buf(mut vm: Vm, v: Val, mut out: str, span: Span) fails { Json
 priv fn flatten_deep_buf(mut vm: Vm, v: Val, mut out: Vec<Val>, span: Span) fails { JsonnetError } {
     match v {
         .Arr(aid) => {
-            let thunks: Vec<u64> = vm.arrays[aid].clone()
-            for tid in thunks {
+            let n: u64 = vm.arrays[aid].len()
+            for i in 0..n {
+                let tid: u64 = vm.arrays[aid][i]
                 let elem: Val = force_thunk(mut vm, tid)?
                 flatten_deep_buf(mut vm, elem, mut out, span)?
             }
         },
         other => out.push(other.clone()),
     }
+}
+
+/// Zero-alloc fast 1-argument `std.*` builtin invocation.
+pub fn call_builtin_1(mut vm: Vm, bid: BuiltinId, t0: u64, span: Span) -> Val fails { JsonnetError } {
+    let slots: [Option<u64>; 4] = [.Some(t0), .None, .None, .None]
+    call_builtin_slots(mut vm, bid, slots, span)?
+}
+
+/// Zero-alloc fast 2-argument `std.*` builtin invocation.
+pub fn call_builtin_2(mut vm: Vm, bid: BuiltinId, t0: u64, t1: u64, span: Span) -> Val fails { JsonnetError } {
+    let n: u64 = builtin_arity(bid)
+    if 2 > n {
+        fail vm.make_error(.RuntimeError, span, "too many arguments: expected at most $n, got 2")
+    }
+    let slots: [Option<u64>; 4] = [.Some(t0), .Some(t1), .None, .None]
+    call_builtin_slots(mut vm, bid, slots, span)?
 }
 
 /// Dispatch any `std.*` builtin invocation.
@@ -868,10 +963,31 @@ pub fn call_builtin(
     move named_thunks: Vec<(str, u64)>,
     span: Span,
 ) -> Val fails { JsonnetError } {
+    if named_thunks.is_empty() {
+        let n: u64 = builtin_arity(bid)
+        let plen: u64 = pos_thunks.len()
+        if plen > n {
+            fail vm.make_error(.RuntimeError, span, "too many arguments: expected at most $n, got $plen")
+        }
+        let slots: [Option<u64>; 4] = [
+            if plen > 0 { .Some(pos_thunks[0]) } else { .None },
+            if plen > 1 { .Some(pos_thunks[1]) } else { .None },
+            if plen > 2 { .Some(pos_thunks[2]) } else { .None },
+            if plen > 3 { .Some(pos_thunks[3]) } else { .None },
+        ]
+        return call_builtin_slots(mut vm, bid, slots, span)?
+    }
     let pnames: Vec<str> = builtin_param_names(bid)
     let slots: Vec<Option<u64>> = bind_builtin_args(vm, pnames.view_of(), move pos_thunks, move named_thunks, span)?
-    let sv: [Option<u64>] = slots.view_of()
+    call_builtin_slots(mut vm, bid, slots.view_of(), span)?
+}
 
+priv fn call_builtin_slots(
+    mut vm: Vm,
+    bid: BuiltinId,
+    sv: [Option<u64>],
+    span: Span,
+) -> Val fails { JsonnetError } {
     match bid {
         // --- Types & Introspection ---
         .Id => req_val(mut vm, sv, 0, "x", span)?,
@@ -883,8 +999,13 @@ pub fn call_builtin(
             let v: Val = req_val(mut vm, sv, 0, "x", span)?
             match v {
                 .Str(s) => {
+                    let bytes: [u8] = s
                     let c: u64 = 0
-                    for _ in s.chars() { c += 1 }
+                    for b in bytes {
+                        if (b & 0xC0u8) != 0x80u8 {
+                            c += 1
+                        }
+                    }
                     Val.Num(c.to_f64())
                 },
                 .Arr(aid) => Val.Num(vm.arrays[aid].len().to_f64()),
@@ -892,7 +1013,7 @@ pub fn call_builtin(
                 .Func(fid) => {
                     let n: u64 = match vm.funcs[fid] {
                         .Closure { params, .. } => params.len(),
-                        .Builtin(b) => builtin_param_names(b).len(),
+                        .Builtin(b) => builtin_arity(b),
                     }
                     Val.Num(n.to_f64())
                 },
@@ -1092,29 +1213,31 @@ pub fn call_builtin(
         },
         .Sum => {
             let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.sum")?
-            let thunks: Vec<u64> = vm.arrays[aid].clone()
+            let n: u64 = vm.arrays[aid].len()
             let acc: f64 = 0.0
-            for tid in thunks {
-                let n: f64 = expect_num(vm, force_thunk(mut vm, tid)?, span, "std.sum")?
-                acc += n
+            for i in 0..n {
+                let tid: u64 = vm.arrays[aid][i]
+                let num: f64 = expect_num(vm, force_thunk(mut vm, tid)?, span, "std.sum")?
+                acc += num
             }
             check_finite(vm, acc, span)?
         },
         .Avg => {
             let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.avg")?
-            let thunks: Vec<u64> = vm.arrays[aid].clone()
-            if thunks.is_empty() {
+            let n: u64 = vm.arrays[aid].len()
+            if n == 0 {
                 match sv[1] {
                     .Some(etid) => return force_thunk(mut vm, etid)?,
                     .None => fail vm.make_error(.RuntimeError, span, "std.avg expected non-empty array"),
                 }
             }
             let acc: f64 = 0.0
-            for tid in thunks {
-                let n: f64 = expect_num(vm, force_thunk(mut vm, tid)?, span, "std.avg")?
-                acc += n
+            for i in 0..n {
+                let tid: u64 = vm.arrays[aid][i]
+                let num: f64 = expect_num(vm, force_thunk(mut vm, tid)?, span, "std.avg")?
+                acc += num
             }
-            check_finite(vm, acc / thunks.len().to_f64(), span)?
+            check_finite(vm, acc / n.to_f64(), span)?
         },
 
         // --- Strings, Formatting, Escaping, Parsing, Encoding, Crypto ---
@@ -1182,14 +1305,16 @@ pub fn call_builtin(
             match (a, b) {
                 (.Str(sa), .Str(sb)) => Val.Bool(sa.starts_with(sb)),
                 (.Arr(aa), .Arr(ab)) => {
-                    let ta: Vec<u64> = vm.arrays[aa].clone()
-                    let tb: Vec<u64> = vm.arrays[ab].clone()
-                    if tb.len() > ta.len() {
+                    let na: u64 = vm.arrays[aa].len()
+                    let nb: u64 = vm.arrays[ab].len()
+                    if nb > na {
                         return Val.Bool(false)
                     }
-                    for i in 0..tb.len() {
-                        let va: Val = force_thunk(mut vm, ta[i])?
-                        let vb: Val = force_thunk(mut vm, tb[i])?
+                    for i in 0..nb {
+                        let ta: u64 = vm.arrays[aa][i]
+                        let tb: u64 = vm.arrays[ab][i]
+                        let va: Val = force_thunk(mut vm, ta)?
+                        let vb: Val = force_thunk(mut vm, tb)?
                         if !val_equals(mut vm, va, vb, span)? {
                             return Val.Bool(false)
                         }
@@ -1205,15 +1330,17 @@ pub fn call_builtin(
             match (a, b) {
                 (.Str(sa), .Str(sb)) => Val.Bool(sa.ends_with(sb)),
                 (.Arr(aa), .Arr(ab)) => {
-                    let ta: Vec<u64> = vm.arrays[aa].clone()
-                    let tb: Vec<u64> = vm.arrays[ab].clone()
-                    if tb.len() > ta.len() {
+                    let na: u64 = vm.arrays[aa].len()
+                    let nb: u64 = vm.arrays[ab].len()
+                    if nb > na {
                         return Val.Bool(false)
                     }
-                    let off: u64 = ta.len() - tb.len()
-                    for i in 0..tb.len() {
-                        let va: Val = force_thunk(mut vm, ta[off + i])?
-                        let vb: Val = force_thunk(mut vm, tb[i])?
+                    let off: u64 = na - nb
+                    for i in 0..nb {
+                        let ta: u64 = vm.arrays[aa][off + i]
+                        let tb: u64 = vm.arrays[ab][i]
+                        let va: Val = force_thunk(mut vm, ta)?
+                        let vb: Val = force_thunk(mut vm, tb)?
                         if !val_equals(mut vm, va, vb, span)? {
                             return Val.Bool(false)
                         }
@@ -1226,6 +1353,26 @@ pub fn call_builtin(
         .AsciiLower => {
             let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.asciiLower")?
             let bytes: [u8] = s
+            let changed: bool = false
+            let has_hi: bool = false
+            for b in bytes {
+                if b >= 'A' && b <= 'Z' {
+                    changed = true
+                } else if b >= 128u8 {
+                    has_hi = true
+                }
+            }
+            if !changed {
+                return Val.Str(move s)
+            }
+            if !has_hi {
+                let out: str = std.text.with_capacity(bytes.len)
+                for b in bytes {
+                    let c: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+                    out.push_byte(c & 127u8)
+                }
+                return Val.Str(move out)
+            }
             let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len)
             for b in bytes {
                 if b >= 'A' && b <= 'Z' {
@@ -1240,6 +1387,26 @@ pub fn call_builtin(
         .AsciiUpper => {
             let s: str = expect_str(vm, req_val(mut vm, sv, 0, "str", span)?, span, "std.asciiUpper")?
             let bytes: [u8] = s
+            let changed: bool = false
+            let has_hi: bool = false
+            for b in bytes {
+                if b >= 'a' && b <= 'z' {
+                    changed = true
+                } else if b >= 128u8 {
+                    has_hi = true
+                }
+            }
+            if !changed {
+                return Val.Str(move s)
+            }
+            if !has_hi {
+                let out: str = std.text.with_capacity(bytes.len)
+                for b in bytes {
+                    let c: u8 = if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+                    out.push_byte(c & 127u8)
+                }
+                return Val.Str(move out)
+            }
             let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len)
             for b in bytes {
                 if b >= 'a' && b <= 'z' {
@@ -1283,12 +1450,13 @@ pub fn call_builtin(
         .Join => {
             let sep: Val = req_val(mut vm, sv, 0, "sep", span)?
             let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 1, "arr", span)?, span, "std.join")?
-            let thunks: Vec<u64> = vm.arrays[aid].clone()
+            let n: u64 = vm.arrays[aid].len()
             match sep {
                 .Str(sep_s) => {
-                    let out: str = ""
+                    let out: str = std.text.with_capacity(n * 8)
                     let first: bool = true
-                    for tid in thunks {
+                    for i in 0..n {
+                        let tid: u64 = vm.arrays[aid][i]
                         let item: Val = force_thunk(mut vm, tid)?
                         match item {
                             .Null => {},
@@ -1303,20 +1471,21 @@ pub fn call_builtin(
                     Val.Str(move out)
                 },
                 .Arr(sep_aid) => {
-                    let sep_thunks: Vec<u64> = vm.arrays[sep_aid].clone()
+                    let sep_n: u64 = vm.arrays[sep_aid].len()
                     let out: Vec<u64> = []
                     let first: bool = true
-                    for tid in thunks {
+                    for i in 0..n {
+                        let tid: u64 = vm.arrays[aid][i]
                         let item: Val = force_thunk(mut vm, tid)?
                         match item {
                             .Null => {},
                             .Arr(sub_aid) => {
                                 if !first {
-                                    for st in sep_thunks { out.push(st) }
+                                    for j in 0..sep_n { out.push(vm.arrays[sep_aid][j]) }
                                 }
                                 first = false
-                                let sub_t: Vec<u64> = vm.arrays[sub_aid].clone()
-                                for st in sub_t { out.push(st) }
+                                let sub_n: u64 = vm.arrays[sub_aid].len()
+                                for j in 0..sub_n { out.push(vm.arrays[sub_aid][j]) }
                             },
                             _ => fail vm.make_error(.TypeError, span, "in std.join all items should be arrays"),
                         }
@@ -1334,15 +1503,16 @@ pub fn call_builtin(
         },
         .Lines => {
             let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.lines")?
-            let thunks: Vec<u64> = vm.arrays[aid].clone()
-            let out: str = ""
-            for tid in thunks {
+            let n: u64 = vm.arrays[aid].len()
+            let out: str = std.text.with_capacity(n * 16)
+            for i in 0..n {
+                let tid: u64 = vm.arrays[aid][i]
                 let item: Val = force_thunk(mut vm, tid)?
                 match item {
                     .Null => {},
                     .Str(s) => {
                         out.push(s)
-                        out.push("\n")
+                        out.push_byte('\n')
                     },
                     _ => fail vm.make_error(.TypeError, span, "in std.lines all items should be strings"),
                 }
@@ -1689,9 +1859,10 @@ pub fn call_builtin(
             let target: Val = req_val(mut vm, sv, 1, "arr", span)?
             match target {
                 .Arr(aid) => {
-                    let src: Vec<u64> = vm.arrays[aid].clone()
-                    let out: Vec<u64> = Vec.with_capacity(src.len())
-                    for etid in src {
+                    let n: u64 = vm.arrays[aid].len()
+                    let out: Vec<u64> = Vec.with_capacity(n)
+                    for i in 0..n {
+                        let etid: u64 = vm.arrays[aid][i]
                         let mtid: u64 = vm.alloc_thunk(ThunkState.PendingApply1 { func: fid, arg: etid, span })
                         out.push(mtid)
                     }
@@ -1714,11 +1885,12 @@ pub fn call_builtin(
             let target: Val = req_val(mut vm, sv, 1, "arr", span)?
             match target {
                 .Arr(aid) => {
-                    let src: Vec<u64> = vm.arrays[aid].clone()
-                    let out: Vec<u64> = Vec.with_capacity(src.len())
-                    for i in 0..src.len() {
+                    let n: u64 = vm.arrays[aid].len()
+                    let out: Vec<u64> = Vec.with_capacity(n)
+                    for i in 0..n {
+                        let etid: u64 = vm.arrays[aid][i]
                         let itid: u64 = vm.alloc_thunk(ThunkState.Evaluated(Val.Num(i.to_f64())))
-                        let mtid: u64 = vm.alloc_thunk(ThunkState.PendingApply2 { func: fid, arg0: itid, arg1: src[i], span })
+                        let mtid: u64 = vm.alloc_thunk(ThunkState.PendingApply2 { func: fid, arg0: itid, arg1: etid, span })
                         out.push(mtid)
                     }
                     Val.Arr(vm.alloc_arr(move out))
@@ -1741,10 +1913,11 @@ pub fn call_builtin(
         .Filter => {
             let fid: u64 = expect_func(vm, req_val(mut vm, sv, 0, "func", span)?, span, "std.filter")?
             let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 1, "arr", span)?, span, "std.filter")?
-            let src: Vec<u64> = vm.arrays[aid].clone()
+            let n: u64 = vm.arrays[aid].len()
             let out: Vec<u64> = []
-            for etid in src {
-                let keep_v: Val = call_func_thunks(mut vm, fid, [etid], [], false, span)?
+            for i in 0..n {
+                let etid: u64 = vm.arrays[aid][i]
+                let keep_v: Val = call_func_1(mut vm, fid, etid, false, span)?
                 let keep: bool = expect_bool(vm, keep_v, span, "std.filter predicate")?
                 if keep {
                     out.push(etid)
@@ -1756,10 +1929,11 @@ pub fn call_builtin(
             let ffid: u64 = expect_func(vm, req_val(mut vm, sv, 0, "filter_func", span)?, span, "std.filterMap")?
             let mfid: u64 = expect_func(vm, req_val(mut vm, sv, 1, "map_func", span)?, span, "std.filterMap")?
             let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 2, "arr", span)?, span, "std.filterMap")?
-            let src: Vec<u64> = vm.arrays[aid].clone()
+            let n: u64 = vm.arrays[aid].len()
             let out: Vec<u64> = []
-            for etid in src {
-                let keep_v: Val = call_func_thunks(mut vm, ffid, [etid], [], false, span)?
+            for i in 0..n {
+                let etid: u64 = vm.arrays[aid][i]
+                let keep_v: Val = call_func_1(mut vm, ffid, etid, false, span)?
                 let keep: bool = expect_bool(vm, keep_v, span, "std.filterMap predicate")?
                 if keep {
                     let mtid: u64 = vm.alloc_thunk(ThunkState.PendingApply1 { func: mfid, arg: etid, span })
@@ -1775,7 +1949,8 @@ pub fn call_builtin(
                 .Str(s) => {
                     let out: str = ""
                     for ch: u32 in s.chars() {
-                        let res: Val = call_func_vals(mut vm, fid, [Val.Str(std.text.from_scalar(ch))], span)?
+                        let ctid: u64 = vm.alloc_thunk(ThunkState.Evaluated(Val.Str(std.text.from_scalar(ch))))
+                        let res: Val = call_func_1(mut vm, fid, ctid, false, span)?
                         match res {
                             .Str(piece) => out.push(piece),
                             .Null => {},
@@ -1785,14 +1960,15 @@ pub fn call_builtin(
                     Val.Str(move out)
                 },
                 .Arr(aid) => {
-                    let src: Vec<u64> = vm.arrays[aid].clone()
+                    let n: u64 = vm.arrays[aid].len()
                     let out: Vec<u64> = []
-                    for etid in src {
-                        let res: Val = call_func_thunks(mut vm, fid, [etid], [], false, span)?
+                    for i in 0..n {
+                        let etid: u64 = vm.arrays[aid][i]
+                        let res: Val = call_func_1(mut vm, fid, etid, false, span)?
                         match res {
                             .Arr(sub_aid) => {
-                                let sub: Vec<u64> = vm.arrays[sub_aid].clone()
-                                for st in sub { out.push(st) }
+                                let sub_n: u64 = vm.arrays[sub_aid].len()
+                                for j in 0..sub_n { out.push(vm.arrays[sub_aid][j]) }
                             },
                             .Null => {},
                             _ => fail vm.make_error(.TypeError, span, "std.flatMap on array requires function returning array or null"),
@@ -1809,10 +1985,11 @@ pub fn call_builtin(
             let acc: Val = req_val(mut vm, sv, 2, "init", span)?
             match target {
                 .Arr(aid) => {
-                    let src: Vec<u64> = vm.arrays[aid].clone()
-                    for etid in src {
+                    let n: u64 = vm.arrays[aid].len()
+                    for i in 0..n {
+                        let etid: u64 = vm.arrays[aid][i]
                         let acc_tid: u64 = vm.alloc_thunk(ThunkState.Evaluated(move acc))
-                        acc = call_func_thunks(mut vm, fid, [acc_tid, etid], [], false, span)?
+                        acc = call_func_2(mut vm, fid, acc_tid, etid, false, span)?
                     }
                     acc
                 },
@@ -1820,7 +1997,7 @@ pub fn call_builtin(
                     for ch: u32 in s.chars() {
                         let acc_tid: u64 = vm.alloc_thunk(ThunkState.Evaluated(move acc))
                         let ctid: u64 = vm.alloc_thunk(ThunkState.Evaluated(Val.Str(std.text.from_scalar(ch))))
-                        acc = call_func_thunks(mut vm, fid, [acc_tid, ctid], [], false, span)?
+                        acc = call_func_2(mut vm, fid, acc_tid, ctid, false, span)?
                     }
                     acc
                 },
@@ -1833,12 +2010,12 @@ pub fn call_builtin(
             let acc: Val = req_val(mut vm, sv, 2, "init", span)?
             match target {
                 .Arr(aid) => {
-                    let src: Vec<u64> = vm.arrays[aid].clone()
-                    let i: u64 = src.len()
+                    let i: u64 = vm.arrays[aid].len()
                     while i > 0 {
                         i -= 1
+                        let etid: u64 = vm.arrays[aid][i]
                         let acc_tid: u64 = vm.alloc_thunk(ThunkState.Evaluated(move acc))
-                        acc = call_func_thunks(mut vm, fid, [src[i], acc_tid], [], false, span)?
+                        acc = call_func_2(mut vm, fid, etid, acc_tid, false, span)?
                     }
                     acc
                 },
@@ -1850,7 +2027,7 @@ pub fn call_builtin(
                         i -= 1
                         let ctid: u64 = vm.alloc_thunk(ThunkState.Evaluated(Val.Str(std.text.from_scalar(chars[i]))))
                         let acc_tid: u64 = vm.alloc_thunk(ThunkState.Evaluated(move acc))
-                        acc = call_func_thunks(mut vm, fid, [ctid, acc_tid], [], false, span)?
+                        acc = call_func_2(mut vm, fid, ctid, acc_tid, false, span)?
                     }
                     acc
                 },
@@ -1859,12 +2036,13 @@ pub fn call_builtin(
         },
         .FlattenArrays => {
             let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arrs", span)?, span, "std.flattenArrays")?
-            let outer: Vec<u64> = vm.arrays[aid].clone()
+            let n: u64 = vm.arrays[aid].len()
             let out: Vec<u64> = []
-            for tid in outer {
+            for i in 0..n {
+                let tid: u64 = vm.arrays[aid][i]
                 let sub_aid: u64 = expect_arr(vm, force_thunk(mut vm, tid)?, span, "std.flattenArrays element")?
-                let sub: Vec<u64> = vm.arrays[sub_aid].clone()
-                for st in sub { out.push(st) }
+                let sub_n: u64 = vm.arrays[sub_aid].len()
+                for j in 0..sub_n { out.push(vm.arrays[sub_aid][j]) }
             }
             Val.Arr(vm.alloc_arr(move out))
         },
@@ -1876,24 +2054,24 @@ pub fn call_builtin(
         },
         .Reverse => {
             let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.reverse")?
-            let src: Vec<u64> = vm.arrays[aid].clone()
-            let out: Vec<u64> = Vec.with_capacity(src.len())
-            let i: u64 = src.len()
+            let i: u64 = vm.arrays[aid].len()
+            let out: Vec<u64> = Vec.with_capacity(i)
             while i > 0 {
                 i -= 1
-                out.push(src[i])
+                out.push(vm.arrays[aid][i])
             }
             Val.Arr(vm.alloc_arr(move out))
         },
         .Sort => {
             let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.sort")?
             let keyf: Option<u64> = opt_keyf(mut vm, sv, 1, span)?
-            let src: Vec<u64> = vm.arrays[aid].clone()
-            if src.len() <= 1 {
+            let n: u64 = vm.arrays[aid].len()
+            if n <= 1 {
                 return Val.Arr(aid)
             }
-            let keyed: Vec<(u64, Val)> = Vec.with_capacity(src.len())
-            for tid in src {
+            let keyed: Vec<(u64, Val)> = Vec.with_capacity(n)
+            for i in 0..n {
+                let tid: u64 = vm.arrays[aid][i]
                 let kv: Val = eval_keyf(mut vm, keyf, tid, span)?
                 keyed.push((tid, move kv))
             }
@@ -1905,16 +2083,18 @@ pub fn call_builtin(
         .Uniq => {
             let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.uniq")?
             let keyf: Option<u64> = opt_keyf(mut vm, sv, 1, span)?
-            let src: Vec<u64> = vm.arrays[aid].clone()
-            if src.len() <= 1 {
+            let n: u64 = vm.arrays[aid].len()
+            if n <= 1 {
                 return Val.Arr(aid)
             }
-            let out: Vec<u64> = [src[0]]
-            let last_key: Val = eval_keyf(mut vm, keyf, src[0], span)?
-            for i in 1..src.len() {
-                let cur_key: Val = eval_keyf(mut vm, keyf, src[i], span)?
+            let t0: u64 = vm.arrays[aid][0]
+            let out: Vec<u64> = [t0]
+            let last_key: Val = eval_keyf(mut vm, keyf, t0, span)?
+            for i in 1..n {
+                let ti: u64 = vm.arrays[aid][i]
+                let cur_key: Val = eval_keyf(mut vm, keyf, ti, span)?
                 if !val_equals(mut vm, last_key, cur_key, span)? {
-                    out.push(src[i])
+                    out.push(ti)
                 }
                 last_key = move cur_key
             }
@@ -1923,12 +2103,13 @@ pub fn call_builtin(
         .Set => {
             let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.set")?
             let keyf: Option<u64> = opt_keyf(mut vm, sv, 1, span)?
-            let src: Vec<u64> = vm.arrays[aid].clone()
-            if src.len() <= 1 {
+            let n: u64 = vm.arrays[aid].len()
+            if n <= 1 {
                 return Val.Arr(aid)
             }
-            let keyed: Vec<(u64, Val)> = Vec.with_capacity(src.len())
-            for tid in src {
+            let keyed: Vec<(u64, Val)> = Vec.with_capacity(n)
+            for i in 0..n {
+                let tid: u64 = vm.arrays[aid][i]
                 let kv: Val = eval_keyf(mut vm, keyf, tid, span)?
                 keyed.push((tid, move kv))
             }
@@ -1936,7 +2117,7 @@ pub fn call_builtin(
             let out: Vec<u64> = [sorted[0].0]
             let last_k: Val = sorted[0].1.clone()
             for i in 1..sorted.len() {
-                if !val_equals(mut vm, last_k, sorted[i].1.clone(), span)? {
+                if !val_equals(mut vm, last_k, sorted[i].1, span)? {
                     out.push(sorted[i].0)
                     last_k = sorted[i].1.clone()
                 }
@@ -1947,13 +2128,13 @@ pub fn call_builtin(
             let xtid: u64 = req_thunk(vm, sv, 0, "x", span)?
             let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 1, "arr", span)?, span, "std.setMember")?
             let keyf: Option<u64> = opt_keyf(mut vm, sv, 2, span)?
-            let src: Vec<u64> = vm.arrays[aid].clone()
             let xk: Val = eval_keyf(mut vm, keyf, xtid, span)?
             let lo: u64 = 0
-            let hi: u64 = src.len()
+            let hi: u64 = vm.arrays[aid].len()
             while lo < hi {
                 let mid: u64 = lo + (hi - lo) / 2
-                let mk: Val = eval_keyf(mut vm, keyf, src[mid], span)?
+                let mtid: u64 = vm.arrays[aid][mid]
+                let mk: Val = eval_keyf(mut vm, keyf, mtid, span)?
                 let ord: Ordering = val_compare(mut vm, mk, xk, span)?
                 match ord {
                     .Less => lo = mid + 1,
@@ -1967,51 +2148,55 @@ pub fn call_builtin(
             let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "a", span)?, span, "std.setUnion")?
             let b_aid: u64 = expect_arr(vm, req_val(mut vm, sv, 1, "b", span)?, span, "std.setUnion")?
             let keyf: Option<u64> = opt_keyf(mut vm, sv, 2, span)?
-            let sa: Vec<u64> = vm.arrays[aid].clone()
-            let sb: Vec<u64> = vm.arrays[b_aid].clone()
+            let na: u64 = vm.arrays[aid].len()
+            let nb: u64 = vm.arrays[b_aid].len()
             let ia: u64 = 0
             let ib: u64 = 0
             let out: Vec<u64> = []
-            while ia < sa.len() && ib < sb.len() {
-                let ka: Val = eval_keyf(mut vm, keyf, sa[ia], span)?
-                let kb: Val = eval_keyf(mut vm, keyf, sb[ib], span)?
+            while ia < na && ib < nb {
+                let ta: u64 = vm.arrays[aid][ia]
+                let tb: u64 = vm.arrays[b_aid][ib]
+                let ka: Val = eval_keyf(mut vm, keyf, ta, span)?
+                let kb: Val = eval_keyf(mut vm, keyf, tb, span)?
                 match val_compare(mut vm, ka, kb, span)? {
                     .Less => {
-                        out.push(sa[ia])
+                        out.push(ta)
                         ia += 1
                     },
                     .Greater => {
-                        out.push(sb[ib])
+                        out.push(tb)
                         ib += 1
                     },
                     .Equal => {
-                        out.push(sa[ia])
+                        out.push(ta)
                         ia += 1
                         ib += 1
                     },
                 }
             }
-            while ia < sa.len() { out.push(sa[ia]); ia += 1 }
-            while ib < sb.len() { out.push(sb[ib]); ib += 1 }
+            while ia < na { out.push(vm.arrays[aid][ia]); ia += 1 }
+            while ib < nb { out.push(vm.arrays[b_aid][ib]); ib += 1 }
             Val.Arr(vm.alloc_arr(move out))
         },
         .SetInter => {
             let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "a", span)?, span, "std.setInter")?
             let b_aid: u64 = expect_arr(vm, req_val(mut vm, sv, 1, "b", span)?, span, "std.setInter")?
             let keyf: Option<u64> = opt_keyf(mut vm, sv, 2, span)?
-            let sa: Vec<u64> = vm.arrays[aid].clone()
-            let sb: Vec<u64> = vm.arrays[b_aid].clone()
+            let na: u64 = vm.arrays[aid].len()
+            let nb: u64 = vm.arrays[b_aid].len()
             let ia: u64 = 0
             let ib: u64 = 0
             let out: Vec<u64> = []
-            while ia < sa.len() && ib < sb.len() {
-                let ka: Val = eval_keyf(mut vm, keyf, sa[ia], span)?
-                let kb: Val = eval_keyf(mut vm, keyf, sb[ib], span)?
+            while ia < na && ib < nb {
+                let ta: u64 = vm.arrays[aid][ia]
+                let tb: u64 = vm.arrays[b_aid][ib]
+                let ka: Val = eval_keyf(mut vm, keyf, ta, span)?
+                let kb: Val = eval_keyf(mut vm, keyf, tb, span)?
                 match val_compare(mut vm, ka, kb, span)? {
                     .Less => ia += 1,
                     .Greater => ib += 1,
                     .Equal => {
-                        out.push(sa[ia])
+                        out.push(ta)
                         ia += 1
                         ib += 1
                     },
@@ -2023,17 +2208,19 @@ pub fn call_builtin(
             let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "a", span)?, span, "std.setDiff")?
             let b_aid: u64 = expect_arr(vm, req_val(mut vm, sv, 1, "b", span)?, span, "std.setDiff")?
             let keyf: Option<u64> = opt_keyf(mut vm, sv, 2, span)?
-            let sa: Vec<u64> = vm.arrays[aid].clone()
-            let sb: Vec<u64> = vm.arrays[b_aid].clone()
+            let na: u64 = vm.arrays[aid].len()
+            let nb: u64 = vm.arrays[b_aid].len()
             let ia: u64 = 0
             let ib: u64 = 0
             let out: Vec<u64> = []
-            while ia < sa.len() && ib < sb.len() {
-                let ka: Val = eval_keyf(mut vm, keyf, sa[ia], span)?
-                let kb: Val = eval_keyf(mut vm, keyf, sb[ib], span)?
+            while ia < na && ib < nb {
+                let ta: u64 = vm.arrays[aid][ia]
+                let tb: u64 = vm.arrays[b_aid][ib]
+                let ka: Val = eval_keyf(mut vm, keyf, ta, span)?
+                let kb: Val = eval_keyf(mut vm, keyf, tb, span)?
                 match val_compare(mut vm, ka, kb, span)? {
                     .Less => {
-                        out.push(sa[ia])
+                        out.push(ta)
                         ia += 1
                     },
                     .Greater => ib += 1,
@@ -2043,7 +2230,7 @@ pub fn call_builtin(
                     },
                 }
             }
-            while ia < sa.len() { out.push(sa[ia]); ia += 1 }
+            while ia < na { out.push(vm.arrays[aid][ia]); ia += 1 }
             Val.Arr(vm.alloc_arr(move out))
         },
         .Member | .Contains => {
@@ -2055,8 +2242,9 @@ pub fn call_builtin(
                     Val.Bool(!needle.is_empty() && s.contains(needle))
                 },
                 .Arr(aid) => {
-                    let src: Vec<u64> = vm.arrays[aid].clone()
-                    for tid in src {
+                    let n: u64 = vm.arrays[aid].len()
+                    for i in 0..n {
+                        let tid: u64 = vm.arrays[aid][i]
                         let iv: Val = force_thunk(mut vm, tid)?
                         if val_equals(mut vm, iv, elem, span)? {
                             return Val.Bool(true)
@@ -2070,9 +2258,10 @@ pub fn call_builtin(
         .Count => {
             let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.count")?
             let x: Val = req_val(mut vm, sv, 1, "x", span)?
-            let src: Vec<u64> = vm.arrays[aid].clone()
+            let n: u64 = vm.arrays[aid].len()
             let cnt: u64 = 0
-            for tid in src {
+            for i in 0..n {
+                let tid: u64 = vm.arrays[aid][i]
                 let iv: Val = force_thunk(mut vm, tid)?
                 if val_equals(mut vm, iv, x, span)? {
                     cnt += 1
@@ -2083,10 +2272,11 @@ pub fn call_builtin(
         .Find => {
             let val: Val = req_val(mut vm, sv, 0, "value", span)?
             let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 1, "arr", span)?, span, "std.find")?
-            let src: Vec<u64> = vm.arrays[aid].clone()
+            let n: u64 = vm.arrays[aid].len()
             let out: Vec<Val> = []
-            for i in 0..src.len() {
-                let iv: Val = force_thunk(mut vm, src[i])?
+            for i in 0..n {
+                let tid: u64 = vm.arrays[aid][i]
+                let iv: Val = force_thunk(mut vm, tid)?
                 if val_equals(mut vm, iv, val, span)? {
                     out.push(Val.Num(i.to_f64()))
                 }
@@ -2096,21 +2286,22 @@ pub fn call_builtin(
         .Remove => {
             let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.remove")?
             let elem: Val = req_val(mut vm, sv, 1, "elem", span)?
-            let src: Vec<u64> = vm.arrays[aid].clone()
-            let found_idx: Option<u64> = .None
-            for i in 0..src.len() {
-                let iv: Val = force_thunk(mut vm, src[i])?
+            let n: u64 = vm.arrays[aid].len()
+            let found_idx: Option<u64> = for i in 0..n {
+                let tid: u64 = vm.arrays[aid][i]
+                let iv: Val = force_thunk(mut vm, tid)?
                 if val_equals(mut vm, iv, elem, span)? {
-                    found_idx = .Some(i)
-                    break
+                    break .Some(i)
                 }
+            } else {
+                .None
             }
             match found_idx {
                 .None => Val.Arr(aid),
                 .Some(ri) => {
-                    let out: Vec<u64> = Vec.with_capacity(src.len() - 1)
-                    for i in 0..src.len() {
-                        if i != ri { out.push(src[i]) }
+                    let out: Vec<u64> = Vec.with_capacity(n - 1)
+                    for i in 0..n {
+                        if i != ri { out.push(vm.arrays[aid][i]) }
                     }
                     Val.Arr(vm.alloc_arr(move out))
                 },
@@ -2119,22 +2310,23 @@ pub fn call_builtin(
         .RemoveAt => {
             let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.removeAt")?
             let at_f: f64 = expect_num(vm, req_val(mut vm, sv, 1, "at", span)?, span, "std.removeAt")?
-            let src: Vec<u64> = vm.arrays[aid].clone()
-            let len_i: i64 = src.len().to_i64()
+            let n: u64 = vm.arrays[aid].len()
+            let len_i: i64 = n.to_i64()
             let at_i: i64 = at_f.trunc().to_i64()
             let adj: i64 = if at_i < 0i64 { len_i + at_i } else { at_i }
             let out: Vec<u64> = []
-            for i in 0..src.len() {
+            for i in 0..n {
                 if i.to_i64() != adj {
-                    out.push(src[i])
+                    out.push(vm.arrays[aid][i])
                 }
             }
             Val.Arr(vm.alloc_arr(move out))
         },
         .All => {
             let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.all")?
-            let src: Vec<u64> = vm.arrays[aid].clone()
-            for tid in src {
+            let n: u64 = vm.arrays[aid].len()
+            for i in 0..n {
+                let tid: u64 = vm.arrays[aid][i]
                 let b: bool = expect_bool(vm, force_thunk(mut vm, tid)?, span, "std.all")?
                 if !b { return Val.Bool(false) }
             }
@@ -2142,8 +2334,9 @@ pub fn call_builtin(
         },
         .Any => {
             let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.any")?
-            let src: Vec<u64> = vm.arrays[aid].clone()
-            for tid in src {
+            let n: u64 = vm.arrays[aid].len()
+            for i in 0..n {
+                let tid: u64 = vm.arrays[aid][i]
                 let b: bool = expect_bool(vm, force_thunk(mut vm, tid)?, span, "std.any")?
                 if b { return Val.Bool(true) }
             }
@@ -2152,19 +2345,20 @@ pub fn call_builtin(
         .MinArray => {
             let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.minArray")?
             let keyf: Option<u64> = opt_keyf(mut vm, sv, 1, span)?
-            let src: Vec<u64> = vm.arrays[aid].clone()
-            if src.is_empty() {
+            let n: u64 = vm.arrays[aid].len()
+            if n == 0 {
                 match sv[2] {
                     .Some(etid) => return force_thunk(mut vm, etid)?,
                     .None => fail vm.make_error(.RuntimeError, span, "std.minArray expected non-empty array"),
                 }
             }
-            let best_tid: u64 = src[0]
-            let best_k: Val = eval_keyf(mut vm, keyf, src[0], span)?
-            for i in 1..src.len() {
-                let ck: Val = eval_keyf(mut vm, keyf, src[i], span)?
+            let best_tid: u64 = vm.arrays[aid][0]
+            let best_k: Val = eval_keyf(mut vm, keyf, best_tid, span)?
+            for i in 1..n {
+                let ti: u64 = vm.arrays[aid][i]
+                let ck: Val = eval_keyf(mut vm, keyf, ti, span)?
                 if val_compare(mut vm, ck, best_k, span)? is .Less {
-                    best_tid = src[i]
+                    best_tid = ti
                     best_k = move ck
                 }
             }
@@ -2173,19 +2367,20 @@ pub fn call_builtin(
         .MaxArray => {
             let aid: u64 = expect_arr(vm, req_val(mut vm, sv, 0, "arr", span)?, span, "std.maxArray")?
             let keyf: Option<u64> = opt_keyf(mut vm, sv, 1, span)?
-            let src: Vec<u64> = vm.arrays[aid].clone()
-            if src.is_empty() {
+            let n: u64 = vm.arrays[aid].len()
+            if n == 0 {
                 match sv[2] {
                     .Some(etid) => return force_thunk(mut vm, etid)?,
                     .None => fail vm.make_error(.RuntimeError, span, "std.maxArray expected non-empty array"),
                 }
             }
-            let best_tid: u64 = src[0]
-            let best_k: Val = eval_keyf(mut vm, keyf, src[0], span)?
-            for i in 1..src.len() {
-                let ck: Val = eval_keyf(mut vm, keyf, src[i], span)?
+            let best_tid: u64 = vm.arrays[aid][0]
+            let best_k: Val = eval_keyf(mut vm, keyf, best_tid, span)?
+            for i in 1..n {
+                let ti: u64 = vm.arrays[aid][i]
+                let ck: Val = eval_keyf(mut vm, keyf, ti, span)?
                 if val_compare(mut vm, ck, best_k, span)? is .Greater {
-                    best_tid = src[i]
+                    best_tid = ti
                     best_k = move ck
                 }
             }
@@ -2206,13 +2401,13 @@ pub fn call_builtin(
                     Val.Str(std.text.repeat(s, cnt))
                 },
                 .Arr(aid) => {
-                    let src: Vec<u64> = vm.arrays[aid].clone()
-                    if cnt > 0 && src.len() > vm.limits.max_collection_len / cnt {
+                    let n: u64 = vm.arrays[aid].len()
+                    if cnt > 0 && n > vm.limits.max_collection_len / cnt {
                         fail vm.make_error(.RuntimeError, span, "std.repeat exceeds max_collection_len")
                     }
-                    let out: Vec<u64> = Vec.with_capacity(src.len() * cnt)
+                    let out: Vec<u64> = Vec.with_capacity(n * cnt)
                     for _ in 0..cnt {
-                        for t in src { out.push(t) }
+                        for i in 0..n { out.push(vm.arrays[aid][i]) }
                     }
                     Val.Arr(vm.alloc_arr(move out))
                 },
@@ -2283,17 +2478,11 @@ pub fn call_builtin(
             let out: Vec<Val> = Vec.with_capacity(names.len())
             for k in move names {
                 let fv: Val = obj_get_field(mut vm, oid, k, span)?
-                let kv_fields: std.SecureMap<str, FieldDef> = new_smap(vm.sip_key)
-                kv_fields.insert("key", FieldDef { source: .Const(Val.Str(move k)), plus: false, vis: .Default, span })
-                kv_fields.insert("value", FieldDef { source: .Const(move fv), plus: false, vis: .Default, span })
-                let lid: u64 = vm.alloc_layer(LayerData.Fields {
-                    env: 0,
-                    outer_root: .None,
-                    locals: [],
-                    asserts: [],
-                    field_order: ["key", "value"],
-                    fields: move kv_fields,
-                })
+                let small: Vec<(str, FieldDef)> = [
+                    ("key", FieldDef { source: .Const(Val.Str(move k)), plus: false, vis: .Default, span }),
+                    ("value", FieldDef { source: .Const(move fv), plus: false, vis: .Default, span }),
+                ]
+                let lid: u64 = alloc_small_layer(mut vm, 0u64, .None, [], [], move small)
                 out.push(Val.Obj(vm.alloc_obj([lid], .None)))
             }
             Val.Arr(vm.alloc_arr_vals(move out))
@@ -2304,17 +2493,11 @@ pub fn call_builtin(
             let out: Vec<Val> = Vec.with_capacity(names.len())
             for k in move names {
                 let fv: Val = obj_get_field(mut vm, oid, k, span)?
-                let kv_fields: std.SecureMap<str, FieldDef> = new_smap(vm.sip_key)
-                kv_fields.insert("key", FieldDef { source: .Const(Val.Str(move k)), plus: false, vis: .Default, span })
-                kv_fields.insert("value", FieldDef { source: .Const(move fv), plus: false, vis: .Default, span })
-                let lid: u64 = vm.alloc_layer(LayerData.Fields {
-                    env: 0,
-                    outer_root: .None,
-                    locals: [],
-                    asserts: [],
-                    field_order: ["key", "value"],
-                    fields: move kv_fields,
-                })
+                let small: Vec<(str, FieldDef)> = [
+                    ("key", FieldDef { source: .Const(Val.Str(move k)), plus: false, vis: .Default, span }),
+                    ("value", FieldDef { source: .Const(move fv), plus: false, vis: .Default, span }),
+                ]
+                let lid: u64 = alloc_small_layer(mut vm, 0u64, .None, [], [], move small)
                 out.push(Val.Obj(vm.alloc_obj([lid], .None)))
             }
             Val.Arr(vm.alloc_arr_vals(move out))
@@ -2336,6 +2519,26 @@ pub fn call_builtin(
             let oid: u64 = expect_obj(vm, req_val(mut vm, sv, 1, "obj", span)?, span, "std.mapWithKey")?
             run_obj_assertions(mut vm, oid)?
             let keys: Vec<str> = obj_field_names(vm, oid, false)
+            if keys.len() <= 16u64 {
+                let small: Vec<(str, FieldDef)> = Vec.with_capacity(keys.len())
+                for k in move keys {
+                    let fv: Val = obj_get_field(mut vm, oid, k, span)?
+                    let ktid: u64 = vm.alloc_thunk(ThunkState.Evaluated(Val.Str(k.clone())))
+                    let vtid: u64 = vm.alloc_thunk(ThunkState.Evaluated(move fv))
+                    let res_tid: u64 = vm.alloc_thunk(ThunkState.PendingApply2 { func: fid, arg0: ktid, arg1: vtid, span })
+                    small.push((
+                        move k,
+                        FieldDef {
+                            source: .Thunk(res_tid),
+                            plus: false,
+                            vis: .Default,
+                            span,
+                        },
+                    ))
+                }
+                let lid: u64 = alloc_small_layer(mut vm, 0u64, .None, [], [], move small)
+                return Val.Obj(vm.alloc_obj([lid], .None))
+            }
             let order: Vec<str> = Vec.with_capacity(keys.len())
             let fields: std.SecureMap<str, FieldDef> = new_smap(vm.sip_key)
             for k in move keys {

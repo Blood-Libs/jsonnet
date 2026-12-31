@@ -24,7 +24,8 @@ priv fn format_uint_radix(val: u64, radix: u64, upper: bool) -> str {
     if val == 0 {
         return "0"
     }
-    let digits: Vec<u8> = []
+    let digits: [u8; 64] = [0u8; 64]
+    let len: u64 = 0u64
     let x: u64 = val
     while x > 0 {
         let rem: u64 = x % radix
@@ -33,14 +34,14 @@ priv fn format_uint_radix(val: u64, radix: u64, upper: bool) -> str {
         } else {
             std.enc.hex_digit_lower(rem)
         }
-        digits.push(b)
+        digits[len] = b & 127u8
+        len += 1u64
         x /= radix
     }
     let out: str = ""
-    let i: u64 = digits.len()
-    while i > 0 {
-        i -= 1
-        out.push_byte(digits[i] & 127u8)
+    while len > 0u64 {
+        len -= 1u64
+        out.push_byte(digits[len] & 127u8)
     }
     out
 }
@@ -212,50 +213,60 @@ priv fn expect_fmt_num(vm: Vm, v: Val, span: Span) -> f64 fails { JsonnetError }
 
 priv fn fetch_next_val(
     mut vm: Vm,
-    is_obj: bool,
-    obj_id: u64,
-    arr_thunks: [u64],
+    src_kind: u8,
+    src_id: u64,
     mut arr_idx: u64,
     mkey: str,
     has_mkey: bool,
     span: Span,
 ) -> Val fails { JsonnetError } {
-    if is_obj {
+    if src_kind == 0u8 {
         if !has_mkey {
             fail vm.make_error(.FormatError, span, "mapping keys required when formatting with an object")
         }
-        if !obj_has_field(vm, obj_id, mkey, true) {
+        if !obj_has_field(vm, src_id, mkey, true) {
             fail vm.make_error(.FormatError, span, "no such format field: $mkey")
         }
-        return obj_get_field(mut vm, obj_id, mkey, span)?
+        return obj_get_field(mut vm, src_id, mkey, span)?
     }
     if has_mkey {
         fail vm.make_error(.FormatError, span, "mapping key '($mkey)' requires an object")
     }
-    if arr_idx >= arr_thunks.len {
+    if src_kind == 1u8 {
+        if arr_idx >= vm.arrays[src_id].len() {
+            fail vm.make_error(.FormatError, span, "not enough values to format string")
+        }
+        let tid: u64 = vm.arrays[src_id][arr_idx]
+        arr_idx += 1
+        return force_thunk(mut vm, tid)?
+    }
+    // Single scalar value wrapped in thunk `src_id`
+    if arr_idx >= 1u64 {
         fail vm.make_error(.FormatError, span, "not enough values to format string")
     }
-    let tid: u64 = arr_thunks[arr_idx]
     arr_idx += 1
-    force_thunk(mut vm, tid)?
+    force_thunk(mut vm, src_id)?
 }
 
 /// Format `fmt` using `vals` per Google Jsonnet `std.format` / `%` semantics.
 pub fn format_string(mut vm: Vm, fmt: str, vals: Val, span: Span) -> str fails { JsonnetError } {
-    let is_obj: bool = false
-    let obj_id: u64 = 0
-    let arr_thunks: Vec<u64> = []
+    let src_kind: u8 = 0u8 // 0 = obj, 1 = arr, 2 = single thunk
+    let src_id: u64 = 0u64
+    let seq_len: u64 = 0u64
     match vals {
         .Obj(oid) => {
-            is_obj = true
-            obj_id = oid
+            src_kind = 0u8
+            src_id = oid
         },
         .Arr(aid) => {
-            arr_thunks = vm.arrays[aid].clone()
+            src_kind = 1u8
+            src_id = aid
+            seq_len = vm.arrays[aid].len()
         },
         single => {
-            let tid: u64 = vm.alloc_thunk(ThunkState.Evaluated(single.clone()))
-            arr_thunks.push(tid)
+            src_kind = 2u8
+            src_id = vm.alloc_thunk(ThunkState.Evaluated(single.clone()))
+            seq_len = 1u64
         },
     }
 
@@ -263,7 +274,7 @@ pub fn format_string(mut vm: Vm, fmt: str, vals: Val, span: Span) -> str fails {
     let n: u64 = bytes.len
     let i: u64 = 0
     let arr_idx: u64 = 0
-    let out: str = ""
+    let out: str = std.text.with_capacity(n + 16u64)
 
     while i < n {
         if bytes[i] != '%' {
@@ -281,9 +292,43 @@ pub fn format_string(mut vm: Vm, fmt: str, vals: Val, span: Span) -> str fails {
         if i >= n {
             fail vm.make_error(.FormatError, span, "truncated format code")
         }
-        if bytes[i] == '%' {
-            out.push("%")
+        let next_b: u8 = bytes[i]
+        if next_b == '%' {
+            out.push_byte('%')
             i += 1
+            continue
+        }
+        // Ultra-fast path for plain `%s` (most common Jsonnet format specifier!)
+        if next_b == 's' {
+            i += 1
+            let val: Val = fetch_next_val(mut vm, src_kind, src_id, mut arr_idx, "", false, span)?
+            match val {
+                .Str(s) => out.push(s),
+                other => {
+                    let sv: str = val_to_string(mut vm, other, span)?
+                    out.push(sv)
+                },
+            }
+            if out.len() > vm.limits.max_string_bytes {
+                fail vm.make_error(.RuntimeError, span, "formatted string exceeds max_string_bytes")
+            }
+            continue
+        }
+        // Ultra-fast path for plain `%d` / `%i` / `%u`
+        if next_b == 'd' || next_b == 'i' || next_b == 'u' {
+            i += 1
+            let val: Val = fetch_next_val(mut vm, src_kind, src_id, mut arr_idx, "", false, span)?
+            let num: f64 = expect_fmt_num(vm, val, span)?
+            let tr: f64 = num.trunc()
+            if tr >= -999999999999999.0 && tr <= 999999999999999.0 {
+                push_jsonnet_num(mut out, tr)
+            } else {
+                if num <= -1.0 { out.push_byte('-') }
+                out.push(format_uint_radix(num.abs().trunc().to_u64(), 10, false))
+            }
+            if out.len() > vm.limits.max_string_bytes {
+                fail vm.make_error(.RuntimeError, span, "formatted string exceeds max_string_bytes")
+            }
             continue
         }
 
@@ -393,10 +438,10 @@ pub fn format_string(mut vm: Vm, fmt: str, vals: Val, span: Span) -> str fails {
             .None => 0,
             .Fixed(w) => w,
             .Star => {
-                if is_obj {
+                if src_kind == 0u8 {
                     fail vm.make_error(.FormatError, span, "cannot use * width with object")
                 }
-                let wv: Val = fetch_next_val(mut vm, false, 0, arr_thunks.view_of(), mut arr_idx, "", false, span)?
+                let wv: Val = fetch_next_val(mut vm, src_kind, src_id, mut arr_idx, "", false, span)?
                 let wn: f64 = expect_fmt_num(vm, wv, span)?
                 if wn < 0.0 {
                     flags.left = true
@@ -410,10 +455,10 @@ pub fn format_string(mut vm: Vm, fmt: str, vals: Val, span: Span) -> str fails {
             .None => .None,
             .Some(.Fixed(pr)) => .Some(pr),
             .Some(.Star) => {
-                if is_obj {
+                if src_kind == 0u8 {
                     fail vm.make_error(.FormatError, span, "cannot use * precision with object")
                 }
-                let pv: Val = fetch_next_val(mut vm, false, 0, arr_thunks.view_of(), mut arr_idx, "", false, span)?
+                let pv: Val = fetch_next_val(mut vm, src_kind, src_id, mut arr_idx, "", false, span)?
                 let pn: f64 = expect_fmt_num(vm, pv, span)?
                 let pu: u64 = if pn < 0.0 { 0 } else { pn.trunc().to_u64() }
                 .Some(pu)
@@ -421,7 +466,7 @@ pub fn format_string(mut vm: Vm, fmt: str, vals: Val, span: Span) -> str fails {
             .Some(.None) => .None,
         }
 
-        let val: Val = fetch_next_val(mut vm, is_obj, obj_id, arr_thunks.view_of(), mut arr_idx, mkey, has_mkey, span)?
+        let val: Val = fetch_next_val(mut vm, src_kind, src_id, mut arr_idx, mkey, has_mkey, span)?
         let zero_pad: u64 = if flags.zero && !flags.left { width } else { 0 }
         let iprec: u64 = prec_opt ?? 0
         let fpprec: u64 = prec_opt ?? 6
@@ -487,22 +532,26 @@ pub fn format_string(mut vm: Vm, fmt: str, vals: Val, span: Span) -> str fails {
             fail vm.make_error(.FormatError, span, "unrecognized format conversion specifier")
         }
 
-        // Pad to field width (counting Unicode scalar chars for alignment)
-        let piece_chars: u64 = 0
-        for _ in piece.chars() {
-            piece_chars += 1
-        }
-        if width > piece_chars {
-            let pad: str = std.text.repeat(" ", width - piece_chars)
-            if flags.left {
-                out.push(piece)
-                out.push(pad)
+        // Pad to field width (only scan Unicode scalar chars when width > 0!)
+        if width == 0u64 {
+            out.push(piece)
+        } else {
+            let piece_chars: u64 = 0
+            for _ in piece.chars() {
+                piece_chars += 1
+            }
+            if width > piece_chars {
+                let pad: str = std.text.repeat(" ", width - piece_chars)
+                if flags.left {
+                    out.push(piece)
+                    out.push(pad)
+                } else {
+                    out.push(pad)
+                    out.push(piece)
+                }
             } else {
-                out.push(pad)
                 out.push(piece)
             }
-        } else {
-            out.push(piece)
         }
 
         if out.len() > vm.limits.max_string_bytes {
@@ -510,7 +559,7 @@ pub fn format_string(mut vm: Vm, fmt: str, vals: Val, span: Span) -> str fails {
         }
     }
 
-    if !is_obj && arr_idx < arr_thunks.len() {
+    if src_kind != 0u8 && arr_idx < seq_len {
         fail vm.make_error(.FormatError, span, "too many values to format string")
     }
     out

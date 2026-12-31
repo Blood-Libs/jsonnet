@@ -92,24 +92,49 @@ priv fn is_digit(b: u8) -> bool {
 }
 
 priv fn keyword_kind(s: view str) -> TokenKind {
-    if s == "assert" { return .KwAssert }
-    if s == "else" { return .KwElse }
-    if s == "error" { return .KwError }
-    if s == "false" { return .KwFalse }
-    if s == "for" { return .KwFor }
-    if s == "function" { return .KwFunction }
-    if s == "if" { return .KwIf }
-    if s == "import" { return .KwImport }
-    if s == "importstr" { return .KwImportStr }
-    if s == "importbin" { return .KwImportBin }
-    if s == "in" { return .KwIn }
-    if s == "local" { return .KwLocal }
-    if s == "null" { return .KwNull }
-    if s == "self" { return .KwSelf }
-    if s == "super" { return .KwSuper }
-    if s == "tailstrict" { return .KwTailstrict }
-    if s == "then" { return .KwThen }
-    if s == "true" { return .KwTrue }
+    let slen: u64 = s.len()
+    if slen < 2u64 || slen > 10u64 { return .Ident }
+    if slen == 2u64 {
+        if s == "if" { return .KwIf }
+        if s == "in" { return .KwIn }
+        return .Ident
+    }
+    if slen == 3u64 {
+        if s == "for" { return .KwFor }
+        return .Ident
+    }
+    if slen == 4u64 {
+        if s == "self" { return .KwSelf }
+        if s == "true" { return .KwTrue }
+        if s == "else" { return .KwElse }
+        if s == "then" { return .KwThen }
+        if s == "null" { return .KwNull }
+        return .Ident
+    }
+    if slen == 5u64 {
+        if s == "local" { return .KwLocal }
+        if s == "false" { return .KwFalse }
+        if s == "super" { return .KwSuper }
+        if s == "error" { return .KwError }
+        return .Ident
+    }
+    if slen == 6u64 {
+        if s == "assert" { return .KwAssert }
+        if s == "import" { return .KwImport }
+        return .Ident
+    }
+    if slen == 8u64 {
+        if s == "function" { return .KwFunction }
+        return .Ident
+    }
+    if slen == 9u64 {
+        if s == "importstr" { return .KwImportStr }
+        if s == "importbin" { return .KwImportBin }
+        return .Ident
+    }
+    if slen == 10u64 {
+        if s == "tailstrict" { return .KwTailstrict }
+    }
     .Ident
 }
 
@@ -155,7 +180,21 @@ priv fn lex_quoted_string(
 ) -> (str, u64) fails { JsonnetError } {
     let n: u64 = bytes.len
     let i: u64 = start + 1
-    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Fast path: scan directly in valid UTF-8 `src` when there are no escapes (zero Bytes alloc & zero UTF-8 re-check!)
+    let content_start: u64 = i
+    while i < n && bytes[i] != quote && bytes[i] != '\\' {
+        i += 1
+    }
+    if i >= n {
+        fail error_at(.LexError, file, src, start, "unterminated string literal")
+    }
+    if bytes[i] == quote {
+        return (src[content_start..i].clone(), i + 1)
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(i - content_start + 16)
+    if i > content_start {
+        buf.push_bytes(bytes[content_start..i])
+    }
     while i < n {
         let b: u8 = bytes[i]
         if b == quote {
@@ -393,17 +432,26 @@ priv fn lex_number(
 ) -> (f64, u64) fails { JsonnetError } {
     let n: u64 = bytes.len
     let i: u64 = start
+    let acc: u64 = 0u64
+    let digits: u64 = 0u64
+    let is_float: bool = false
     if bytes[i] == '0' {
         i += 1
+        digits = 1u64
         if i < n && is_digit(bytes[i]) {
             fail error_at(.LexError, file, src, start, "leading zeros are not allowed in numbers")
         }
     } else {
         while i < n && is_digit(bytes[i]) {
+            if digits < 15u64 {
+                acc = acc * 10u64 + (bytes[i] - '0').to_u64()
+            }
+            digits += 1u64
             i += 1
         }
     }
     if i < n && bytes[i] == '.' {
+        is_float = true
         i += 1
         if i >= n || !is_digit(bytes[i]) {
             fail error_at(.LexError, file, src, i, "expected digit after decimal point")
@@ -413,6 +461,7 @@ priv fn lex_number(
         }
     }
     if i < n && (bytes[i] == 'e' || bytes[i] == 'E') {
+        is_float = true
         i += 1
         if i < n && (bytes[i] == '+' || bytes[i] == '-') {
             i += 1
@@ -423,6 +472,9 @@ priv fn lex_number(
         while i < n && is_digit(bytes[i]) {
             i += 1
         }
+    }
+    if !is_float && digits <= 15u64 {
+        return (acc.to_f64(), i)
     }
     let num: f64 = std.num.parse_f64_bytes(bytes[start..i]) catch {
         _ => fail error_at(.LexError, file, src, start, "invalid numeric literal")
@@ -441,52 +493,46 @@ pub fn lex(src: str, file_id: u64, file: str) -> Vec<Token> fails { JsonnetError
     let tokens: Vec<Token> = Vec.with_capacity(n / 4 + 8)
 
     while i < n {
+        // Tight inner whitespace skip
+        while i < n {
+            let wb: u8 = bytes[i]
+            if wb == ' ' || wb == '\n' || wb == '\t' || wb == '\r' {
+                i += 1
+            } else {
+                break
+            }
+        }
+        if i >= n {
+            break
+        }
         let b: u8 = bytes[i]
-
-        // Whitespace
-        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
-            i += 1
-            continue
-        }
-
-        // Line comments: # ... or // ...
-        if b == '#' {
-            i += 1
-            while i < n && bytes[i] != '\n' {
-                i += 1
-            }
-            continue
-        }
-        if b == '/' && i + 1 < n && bytes[i + 1] == '/' {
-            i += 2
-            while i < n && bytes[i] != '\n' {
-                i += 1
-            }
-            continue
-        }
-        // Block comment: /* ... */
-        if b == '/' && i + 1 < n && bytes[i + 1] == '*' {
-            let start: u64 = i
-            i += 2
-            let closed: bool = false
-            while i + 1 < n {
-                if bytes[i] == '*' && bytes[i + 1] == '/' {
-                    i += 2
-                    closed = true
-                    break
-                }
-                i += 1
-            }
-            if !closed {
-                fail error_at(.LexError, file, src, start, "unterminated block comment")
-            }
-            continue
-        }
-
         let start: u64 = i
 
+        // Identifiers & keywords (most frequent token class)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+            i += 1
+            while i < n {
+                let c: u8 = bytes[i]
+                if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            let word: view str = src[start..i]
+            let kind: TokenKind = keyword_kind(word)
+            let text: str = if kind is .Ident { word.to_owned() } else { "" }
+            tokens.push(Token {
+                kind,
+                text: move text,
+                num: 0.0,
+                span: Span { file_id, offset: start, len: i - start },
+            })
+            continue
+        }
+
         // Quoted strings
-        if b == '"' || b == '\'' {
+        if b == '\'' || b == '"' {
             let (s, next_i) = lex_quoted_string(bytes, start, b, file, src)?
             tokens.push(Token {
                 kind: .Str,
@@ -496,6 +542,54 @@ pub fn lex(src: str, file_id: u64, file: str) -> Vec<Token> fails { JsonnetError
             })
             i = next_i
             continue
+        }
+
+        // Numbers
+        if b >= '0' && b <= '9' {
+            let (num, next_i) = lex_number(bytes, start, file, src)?
+            tokens.push(Token {
+                kind: .Number,
+                text: "",
+                num,
+                span: Span { file_id, offset: start, len: next_i - start },
+            })
+            i = next_i
+            continue
+        }
+
+        // Comments (#, //, /*)
+        if b == '#' {
+            i += 1
+            while i < n && bytes[i] != '\n' {
+                i += 1
+            }
+            continue
+        }
+        if b == '/' && i + 1 < n {
+            let b1: u8 = bytes[i + 1]
+            if b1 == '/' {
+                i += 2
+                while i < n && bytes[i] != '\n' {
+                    i += 1
+                }
+                continue
+            }
+            if b1 == '*' {
+                i += 2
+                let closed: bool = false
+                while i + 1 < n {
+                    if bytes[i] == '*' && bytes[i + 1] == '/' {
+                        i += 2
+                        closed = true
+                        break
+                    }
+                    i += 1
+                }
+                if !closed {
+                    fail error_at(.LexError, file, src, start, "unterminated block comment")
+                }
+                continue
+            }
         }
 
         // Verbatim strings @"..." or @'...'
@@ -528,160 +622,64 @@ pub fn lex(src: str, file_id: u64, file: str) -> Vec<Token> fails { JsonnetError
             continue
         }
 
-        // Numbers
-        if is_digit(b) {
-            let (num, next_i) = lex_number(bytes, start, file, src)?
-            tokens.push(Token {
-                kind: .Number,
-                text: "",
-                num,
-                span: Span { file_id, offset: start, len: next_i - start },
-            })
-            i = next_i
-            continue
-        }
-
-        // Identifiers & keywords
-        if is_ident_start(b) {
-            i += 1
-            while i < n && is_ident_cont(bytes[i]) {
-                i += 1
-            }
-            let word: view str = src[start..i]
-            let kind: TokenKind = keyword_kind(word)
-            let text: str = if kind is .Ident { word.to_owned() } else { "" }
-            tokens.push(Token {
-                kind,
-                text: move text,
-                num: 0.0,
-                span: Span { file_id, offset: start, len: i - start },
-            })
-            continue
-        }
-
-        // Colons: :::, ::, :
-        if b == ':' {
-            if i + 2 < n && bytes[i + 1] == ':' && bytes[i + 2] == ':' {
-                tokens.push(Token { kind: .Colon3, text: "", num: 0.0, span: Span { file_id, offset: start, len: 3 } })
-                i += 3
-            } else if i + 1 < n && bytes[i + 1] == ':' {
-                tokens.push(Token { kind: .Colon2, text: "", num: 0.0, span: Span { file_id, offset: start, len: 2 } })
-                i += 2
-            } else {
-                tokens.push(Token { kind: .Colon, text: "", num: 0.0, span: Span { file_id, offset: start, len: 1 } })
-                i += 1
-            }
-            continue
-        }
-
-        // Two-character and single-character operators & punctuation
-        let kind: TokenKind = if b == '(' {
-            i += 1
-            .LParen
-        } else if b == ')' {
-            i += 1
-            .RParen
-        } else if b == '[' {
-            i += 1
-            .LBracket
-        } else if b == ']' {
-            i += 1
-            .RBracket
-        } else if b == '{' {
-            i += 1
-            .LBrace
-        } else if b == '}' {
-            i += 1
-            .RBrace
-        } else if b == ',' {
-            i += 1
-            .Comma
-        } else if b == ';' {
-            i += 1
-            .Semicolon
-        } else if b == '.' {
-            i += 1
-            .Dot
-        } else if b == '$' {
-            i += 1
-            .Dollar
-        } else if b == '+' {
-            i += 1
-            .Plus
-        } else if b == '-' {
-            i += 1
-            .Minus
-        } else if b == '*' {
-            i += 1
-            .Star
-        } else if b == '/' {
-            i += 1
-            .Slash
-        } else if b == '%' {
-            i += 1
-            .Percent
-        } else if b == '~' {
-            i += 1
-            .Tilde
-        } else if b == '^' {
-            i += 1
-            .Caret
-        } else if b == '=' {
-            if i + 1 < n && bytes[i + 1] == '=' {
-                i += 2
-                .EqEq
-            } else {
-                i += 1
-                .Assign
-            }
-        } else if b == '!' {
-            if i + 1 < n && bytes[i + 1] == '=' {
-                i += 2
-                .BangEq
-            } else {
-                i += 1
-                .Bang
-            }
-        } else if b == '<' {
-            if i + 1 < n && bytes[i + 1] == '=' {
-                i += 2
-                .LtEq
-            } else if i + 1 < n && bytes[i + 1] == '<' {
-                i += 2
-                .Shl
-            } else {
-                i += 1
-                .Lt
-            }
-        } else if b == '>' {
-            if i + 1 < n && bytes[i + 1] == '=' {
-                i += 2
-                .GtEq
-            } else if i + 1 < n && bytes[i + 1] == '>' {
-                i += 2
-                .Shr
-            } else {
-                i += 1
-                .Gt
-            }
-        } else if b == '&' {
-            if i + 1 < n && bytes[i + 1] == '&' {
-                i += 2
-                .AmpAmp
-            } else {
-                i += 1
-                .Amp
-            }
-        } else if b == '|' {
-            if i + 1 < n && bytes[i + 1] == '|' {
-                i += 2
-                .PipePipe
-            } else {
-                i += 1
-                .Pipe
-            }
-        } else {
-            fail error_at(.LexError, file, src, start, "unexpected character in input")
+        // Punctuation & operators via O(1) match dispatch
+        let kind: TokenKind = match b {
+            ',' => { i += 1; .Comma },
+            ':' => {
+                if i + 1 < n && bytes[i + 1] == ':' {
+                    if i + 2 < n && bytes[i + 2] == ':' { i += 3; .Colon3 } else { i += 2; .Colon2 }
+                } else {
+                    i += 1
+                    .Colon
+                }
+            },
+            '.' => { i += 1; .Dot },
+            '(' => { i += 1; .LParen },
+            ')' => { i += 1; .RParen },
+            '{' => { i += 1; .LBrace },
+            '}' => { i += 1; .RBrace },
+            '[' => { i += 1; .LBracket },
+            ']' => { i += 1; .RBracket },
+            ';' => { i += 1; .Semicolon },
+            '+' => { i += 1; .Plus },
+            '-' => { i += 1; .Minus },
+            '*' => { i += 1; .Star },
+            '/' => { i += 1; .Slash },
+            '%' => { i += 1; .Percent },
+            '$' => { i += 1; .Dollar },
+            '~' => { i += 1; .Tilde },
+            '^' => { i += 1; .Caret },
+            '=' => {
+                if i + 1 < n && bytes[i + 1] == '=' { i += 2; .EqEq } else { i += 1; .Assign }
+            },
+            '!' => {
+                if i + 1 < n && bytes[i + 1] == '=' { i += 2; .BangEq } else { i += 1; .Bang }
+            },
+            '<' => {
+                if i + 1 < n && bytes[i + 1] == '=' {
+                    i += 2; .LtEq
+                } else if i + 1 < n && bytes[i + 1] == '<' {
+                    i += 2; .Shl
+                } else {
+                    i += 1; .Lt
+                }
+            },
+            '>' => {
+                if i + 1 < n && bytes[i + 1] == '=' {
+                    i += 2; .GtEq
+                } else if i + 1 < n && bytes[i + 1] == '>' {
+                    i += 2; .Shr
+                } else {
+                    i += 1; .Gt
+                }
+            },
+            '&' => {
+                if i + 1 < n && bytes[i + 1] == '&' { i += 2; .AmpAmp } else { i += 1; .Amp }
+            },
+            '|' => {
+                if i + 1 < n && bytes[i + 1] == '|' { i += 2; .PipePipe } else { i += 1; .Pipe }
+            },
+            _ => fail error_at(.LexError, file, src, start, "unexpected character in input"),
         }
 
         tokens.push(Token {

@@ -3,6 +3,31 @@
 /// in-memory `import`/`importstr`/`importbin`, `extVar`, and `tlaVar`.
 namespace jsonnet
 
+const FAST_ENV_BIT: u64 = 0x8000_0000_0000_0000u64
+const FAST_ENV_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+
+priv struct RawFrame {
+    priv span: Span,
+    priv kind: u8, // 0 = object field, 1 = function call, 2 = import, 3 = custom
+    priv name: str,
+}
+
+/// Zero-alloc small lexical scope frame (up to 4 inline bindings; spills to `Vec` if > 4).
+priv struct FastEnv {
+    priv parent: Option<u64>,
+    priv len: u8,
+    priv shadows_std: bool,
+    priv k0: str,
+    priv v0: u64,
+    priv k1: str,
+    priv v1: u64,
+    priv k2: str,
+    priv v2: u64,
+    priv k3: str,
+    priv v3: u64,
+    priv spill: Vec<(str, u64)>,
+}
+
 /// Pure in-memory Jsonnet Virtual Machine (`caps: []`, zero host I/O).
 pub struct Vm {
     pub ast: AstPool,
@@ -24,6 +49,13 @@ pub struct Vm {
     pub call_stack: Vec<StackFrame>,
     pub sip_key: std.crypto.SipKey,
     pub traces: Vec<str>,
+    priv raw_frames: Vec<RawFrame>,
+    priv std_layer_id: u64,
+    priv default_file_env: Option<u64>,
+    priv default_std_tid: u64,
+    priv fast_envs: Vec<FastEnv>,
+    priv obj_caches: Vec<Vec<(str, FieldCacheEntry)>>,
+    priv layer_small: Vec<Vec<(str, FieldDef)>>,
 }
 
 /// Create a new Jsonnet VM with default `EvalLimits`.
@@ -54,9 +86,19 @@ pub fn Vm.with_limits(limits: EvalLimits) -> Vm {
         call_stack: [],
         sip_key: key,
         traces: [],
+        raw_frames: [],
+        std_layer_id: 0,
+        default_file_env: .None,
+        default_std_tid: std.u64.MAX,
+        fast_envs: [],
+        obj_caches: [],
+        layer_small: [],
     }
     let std_id: u64 = build_std_object(mut vm)
     vm.std_obj_id = std_id
+    if !vm.objects[std_id].layers.is_empty() {
+        vm.std_layer_id = vm.objects[std_id].layers[0]
+    }
     vm
 }
 
@@ -180,23 +222,60 @@ pub fn Vm.alloc_arr_vals(mut vm: Vm, move vals: Vec<Val>) -> u64 {
 pub fn Vm.alloc_layer(mut vm: Vm, move layer: LayerData) -> u64 {
     let id: u64 = vm.layers.len()
     vm.layers.push(move layer)
+    vm.layer_small.push([])
+    id
+}
+
+/// Allocate a small object layer (`<= 16` fields) backed by a flat `Vec` (zero `SecureMap` alloc / zero SipHash).
+pub fn alloc_small_layer(
+    mut vm: Vm,
+    env: u64,
+    outer_root: Option<u64>,
+    move locals: Vec<LocalBind>,
+    move asserts: Vec<ObjAssert>,
+    move small: Vec<(str, FieldDef)>,
+) -> u64 {
+    let id: u64 = vm.layers.len()
+    vm.layers.push(LayerData.Fields {
+        env,
+        outer_root,
+        locals: move locals,
+        asserts: move asserts,
+        field_order: [],
+        fields: new_smap(vm.sip_key),
+    })
+    vm.layer_small.push(move small)
     id
 }
 
 pub fn Vm.alloc_obj(mut vm: Vm, move layers: Vec<u64>, top_self: Option<u64>) -> u64 {
     let n: u64 = layers.len()
-    let layer_envs: Vec<Option<u64>> = Vec.with_capacity(n)
-    for _ in 0..n {
-        layer_envs.push(.None)
+    let has_asserts: bool = false
+    let has_locals: bool = false
+    for i in 0u64..n {
+        let lid: u64 = layers[i]
+        if vm.layers[lid] is .Fields { asserts, locals, .. } {
+            if !asserts.is_empty() { has_asserts = true }
+            if !locals.is_empty() { has_locals = true }
+        }
     }
+    let layer_envs: Vec<Option<u64>> = if has_locals {
+        let le: Vec<Option<u64>> = Vec.with_capacity(n)
+        for _ in 0..n { le.push(.None) }
+        move le
+    } else {
+        []
+    }
+    let asserts_state: AssertsState = if has_asserts { .Unchecked } else { .Checked }
     let id: u64 = vm.objects.len()
     vm.objects.push(ObjData {
         layers: move layers,
         top_self,
         layer_envs: move layer_envs,
         cache: new_smap(vm.sip_key),
-        asserts_state: .Unchecked,
+        asserts_state,
     })
+    vm.obj_caches.push([])
     id
 }
 
@@ -208,16 +287,47 @@ pub fn Vm.alloc_func(mut vm: Vm, move f: FuncData) -> u64 {
 
 pub fn Vm.make_error(vm: Vm, kind: ErrorKind, span: Span, message: str) -> JsonnetError {
     let (file, line, col, off) = vm.ast.resolve_span(span)
-    error_with_stack(kind, file, line, col, off, message, vm.call_stack.clone())
+    let stack: Vec<StackFrame> = Vec.with_capacity(vm.call_stack.len() + vm.raw_frames.len())
+    for i in 0u64..vm.call_stack.len() {
+        stack.push(vm.call_stack[i].clone())
+    }
+    for i in 0u64..vm.raw_frames.len() {
+        let (rf_file, rf_line, rf_col, _) = vm.ast.resolve_span(vm.raw_frames[i].span)
+        let rkind: u8 = vm.raw_frames[i].kind
+        let ctx_s: str = if rkind == 0u8 {
+            "object <${vm.raw_frames[i].name}>"
+        } else if rkind == 1u8 {
+            "function call"
+        } else if rkind == 2u8 {
+            "import \"${vm.raw_frames[i].name}\""
+        } else {
+            vm.raw_frames[i].name.clone()
+        }
+        stack.push(StackFrame { file: move rf_file, line: rf_line, col: rf_col, context: move ctx_s })
+    }
+    error_with_stack(kind, file, line, col, off, message, move stack)
+}
+
+@inline
+priv fn push_raw_frame(mut vm: Vm, span: Span, kind: u8, move name: str) {
+    vm.raw_frames.push(RawFrame { span, kind, name: move name })
+}
+
+@inline
+priv fn pop_raw_frame(mut vm: Vm) {
+    if !vm.raw_frames.is_empty() {
+        vm.raw_frames.truncate(vm.raw_frames.len() - 1)
+    }
 }
 
 pub fn Vm.push_frame(mut vm: Vm, span: Span, context: str) {
-    let (file, line, col, _) = vm.ast.resolve_span(span)
-    vm.call_stack.push(StackFrame { file, line, col, context: context.clone() })
+    vm.raw_frames.push(RawFrame { span, kind: 3u8, name: context.clone() })
 }
 
 pub fn Vm.pop_frame(mut vm: Vm) {
-    if !vm.call_stack.is_empty() {
+    if !vm.raw_frames.is_empty() {
+        vm.raw_frames.truncate(vm.raw_frames.len() - 1)
+    } else if !vm.call_stack.is_empty() {
         vm.call_stack.truncate(vm.call_stack.len() - 1)
     }
 }
@@ -253,31 +363,34 @@ pub fn Vm.leave_stack(mut vm: Vm) {
 
 /// Build the root lexical environment for a file, binding `std` with `std.thisFile = filename`.
 pub fn Vm.make_file_env(mut vm: Vm, filename: str) -> u64 {
-    let ffields: std.SecureMap<str, FieldDef> = new_smap(vm.sip_key)
-    ffields.insert(
-        "thisFile",
-        FieldDef {
-            source: .Const(Val.Str(filename.clone())),
-            plus: false,
-            vis: .Hidden,
-            span: Span.none(),
-        },
-    )
-    let file_layer: u64 = vm.alloc_layer(LayerData.Fields {
-        env: 0,
-        outer_root: .None,
-        locals: [],
-        asserts: [],
-        field_order: ["thisFile"],
-        fields: move ffields,
-    })
+    if filename == "<input>" {
+        if vm.default_file_env is .Some(cached) {
+            return cached
+        }
+    }
+    let small: Vec<(str, FieldDef)> = [
+        (
+            "thisFile",
+            FieldDef {
+                source: .Const(Val.Str(filename.clone())),
+                plus: false,
+                vis: .Hidden,
+                span: Span.none(),
+            },
+        ),
+    ]
+    let file_layer: u64 = alloc_small_layer(mut vm, 0u64, .None, [], [], move small)
     let std_layers: Vec<u64> = vm.objects[vm.std_obj_id].layers.clone()
     std_layers.push(file_layer)
     let file_std_obj: u64 = vm.alloc_obj(move std_layers, .None)
 
-    let root_env: u64 = vm.alloc_env(.None)
     let std_tid: u64 = vm.alloc_thunk(ThunkState.Evaluated(Val.Obj(file_std_obj)))
-    vm.envs[root_env].bindings.insert("std", std_tid)
+    let root_env: u64 = alloc_fast_env_1(mut vm, .None, "std", std_tid)
+    vm.fast_envs[root_env & FAST_ENV_MASK].shadows_std = false
+    if filename == "<input>" {
+        vm.default_file_env = .Some(root_env)
+        vm.default_std_tid = std_tid
+    }
     root_env
 }
 
@@ -286,6 +399,7 @@ pub fn Vm.eval_raw(mut vm: Vm, filename: str, src: str) -> Val fails { JsonnetEr
     vm.steps = 0
     vm.stack_depth = 0
     vm.call_stack.clear()
+    vm.raw_frames.clear()
     let root_expr: u64 = parse_into(mut vm.ast, src, filename, vm.limits.max_parse_depth)?
     let root_env: u64 = vm.make_file_env(filename)
     let val: Val = eval_expr(mut vm, root_expr, root_env, .None)?
@@ -339,7 +453,7 @@ pub fn force_thunk(mut vm: Vm, tid: u64) -> Val fails { JsonnetError } {
             }
         },
         .PendingApply1 { func, arg, span } => {
-            call_func_thunks(mut vm, func, [arg], [], false, span) catch {
+            call_func_1(mut vm, func, arg, false, span) catch {
                 e => {
                     vm.thunks[tid] = ThunkState.PendingApply1 { func, arg, span }
                     fail e
@@ -347,7 +461,7 @@ pub fn force_thunk(mut vm: Vm, tid: u64) -> Val fails { JsonnetError } {
             }
         },
         .PendingApply2 { func, arg0, arg1, span } => {
-            call_func_thunks(mut vm, func, [arg0, arg1], [], false, span) catch {
+            call_func_2(mut vm, func, arg0, arg1, false, span) catch {
                 e => {
                     vm.thunks[tid] = ThunkState.PendingApply2 { func, arg0, arg1, span }
                     fail e
@@ -361,14 +475,197 @@ pub fn force_thunk(mut vm: Vm, tid: u64) -> Val fails { JsonnetError } {
     res
 }
 
+@inline
+priv fn env_shadows_std(vm: Vm, parent: Option<u64>) -> bool {
+    match parent {
+        .None => false,
+        .Some(eid) => {
+            if (eid & FAST_ENV_BIT) != 0u64 {
+                vm.fast_envs[eid & FAST_ENV_MASK].shadows_std
+            } else {
+                true
+            }
+        },
+    }
+}
+
+priv fn alloc_fast_env(mut vm: Vm, parent: Option<u64>) -> u64 {
+    let sh: bool = env_shadows_std(vm, parent)
+    let idx: u64 = vm.fast_envs.len()
+    vm.fast_envs.push(FastEnv {
+        parent,
+        len: 0u8,
+        shadows_std: sh,
+        k0: "",
+        v0: 0u64,
+        k1: "",
+        v1: 0u64,
+        k2: "",
+        v2: 0u64,
+        k3: "",
+        v3: 0u64,
+        spill: [],
+    })
+    idx | FAST_ENV_BIT
+}
+
+priv fn alloc_fast_env_1(mut vm: Vm, parent: Option<u64>, move k0: str, v0: u64) -> u64 {
+    let sh: bool = env_shadows_std(vm, parent) || k0 == "std"
+    let idx: u64 = vm.fast_envs.len()
+    vm.fast_envs.push(FastEnv {
+        parent,
+        len: 1u8,
+        shadows_std: sh,
+        k0: move k0,
+        v0,
+        k1: "",
+        v1: 0u64,
+        k2: "",
+        v2: 0u64,
+        k3: "",
+        v3: 0u64,
+        spill: [],
+    })
+    idx | FAST_ENV_BIT
+}
+
+priv fn alloc_fast_env_2(
+    mut vm: Vm,
+    parent: Option<u64>,
+    move k0: str,
+    v0: u64,
+    move k1: str,
+    v1: u64,
+) -> u64 {
+    let sh: bool = env_shadows_std(vm, parent) || k0 == "std" || k1 == "std"
+    let idx: u64 = vm.fast_envs.len()
+    vm.fast_envs.push(FastEnv {
+        parent,
+        len: 2u8,
+        shadows_std: sh,
+        k0: move k0,
+        v0,
+        k1: move k1,
+        v1,
+        k2: "",
+        v2: 0u64,
+        k3: "",
+        v3: 0u64,
+        spill: [],
+    })
+    idx | FAST_ENV_BIT
+}
+
+priv fn env_insert(mut vm: Vm, env_id: u64, move k: str, v: u64) {
+    if (env_id & FAST_ENV_BIT) == 0u64 {
+        vm.envs[env_id].bindings.insert(move k, v)
+        return
+    }
+    let idx: u64 = env_id & FAST_ENV_MASK
+    if k == "std" {
+        vm.fast_envs[idx].shadows_std = true
+    }
+    let n: u8 = vm.fast_envs[idx].len
+    if n == 0u8 {
+        vm.fast_envs[idx].k0 = move k
+        vm.fast_envs[idx].v0 = v
+        vm.fast_envs[idx].len = 1u8
+        return
+    }
+    if n == 1u8 {
+        if vm.fast_envs[idx].k0 == k {
+            vm.fast_envs[idx].v0 = v
+            return
+        }
+        vm.fast_envs[idx].k1 = move k
+        vm.fast_envs[idx].v1 = v
+        vm.fast_envs[idx].len = 2u8
+        return
+    }
+    if n == 2u8 {
+        if vm.fast_envs[idx].k0 == k { vm.fast_envs[idx].v0 = v; return }
+        if vm.fast_envs[idx].k1 == k { vm.fast_envs[idx].v1 = v; return }
+        vm.fast_envs[idx].k2 = move k
+        vm.fast_envs[idx].v2 = v
+        vm.fast_envs[idx].len = 3u8
+        return
+    }
+    if n == 3u8 {
+        if vm.fast_envs[idx].k0 == k { vm.fast_envs[idx].v0 = v; return }
+        if vm.fast_envs[idx].k1 == k { vm.fast_envs[idx].v1 = v; return }
+        if vm.fast_envs[idx].k2 == k { vm.fast_envs[idx].v2 = v; return }
+        vm.fast_envs[idx].k3 = move k
+        vm.fast_envs[idx].v3 = v
+        vm.fast_envs[idx].len = 4u8
+        return
+    }
+    if vm.fast_envs[idx].k0 == k { vm.fast_envs[idx].v0 = v; return }
+    if vm.fast_envs[idx].k1 == k { vm.fast_envs[idx].v1 = v; return }
+    if vm.fast_envs[idx].k2 == k { vm.fast_envs[idx].v2 = v; return }
+    if vm.fast_envs[idx].k3 == k { vm.fast_envs[idx].v3 = v; return }
+    let slen: u64 = vm.fast_envs[idx].spill.len()
+    for i in 0u64..slen {
+        if vm.fast_envs[idx].spill[i].0 == k {
+            vm.fast_envs[idx].spill[i].1 = v
+            return
+        }
+    }
+    vm.fast_envs[idx].spill.push((move k, v))
+}
+
+priv fn env_get_local(vm: Vm, env_id: u64, name: str) -> Option<u64> {
+    if (env_id & FAST_ENV_BIT) == 0u64 {
+        return vm.envs[env_id].bindings.get_cloned_str(name)
+    }
+    let idx: u64 = env_id & FAST_ENV_MASK
+    let n: u8 = vm.fast_envs[idx].len
+    if n >= 1u8 && vm.fast_envs[idx].k0 == name { return .Some(vm.fast_envs[idx].v0) }
+    if n >= 2u8 && vm.fast_envs[idx].k1 == name { return .Some(vm.fast_envs[idx].v1) }
+    if n >= 3u8 && vm.fast_envs[idx].k2 == name { return .Some(vm.fast_envs[idx].v2) }
+    if n >= 4u8 {
+        if vm.fast_envs[idx].k3 == name { return .Some(vm.fast_envs[idx].v3) }
+        let slen: u64 = vm.fast_envs[idx].spill.len()
+        for i in 0u64..slen {
+            if vm.fast_envs[idx].spill[i].0 == name {
+                return .Some(vm.fast_envs[idx].spill[i].1)
+            }
+        }
+    }
+    .None
+}
+
 /// Look up a lexical variable `name` up the `env` chain.
 priv fn lookup_env(vm: Vm, env_id: u64, name: str) -> Option<u64> {
     let cur: Option<u64> = .Some(env_id)
     while cur is .Some(eid) {
-        if vm.envs[eid].bindings.get_cloned_str(name) is .Some(tid) {
-            return .Some(tid)
+        if (eid & FAST_ENV_BIT) != 0u64 {
+            let idx: u64 = eid & FAST_ENV_MASK
+            let n: u8 = vm.fast_envs[idx].len
+            if n >= 1u8 {
+                if vm.fast_envs[idx].k0 == name { return .Some(vm.fast_envs[idx].v0) }
+                if n >= 2u8 {
+                    if vm.fast_envs[idx].k1 == name { return .Some(vm.fast_envs[idx].v1) }
+                    if n >= 3u8 {
+                        if vm.fast_envs[idx].k2 == name { return .Some(vm.fast_envs[idx].v2) }
+                        if n >= 4u8 {
+                            if vm.fast_envs[idx].k3 == name { return .Some(vm.fast_envs[idx].v3) }
+                            let slen: u64 = vm.fast_envs[idx].spill.len()
+                            for i in 0u64..slen {
+                                if vm.fast_envs[idx].spill[i].0 == name {
+                                    return .Some(vm.fast_envs[idx].spill[i].1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cur = vm.fast_envs[idx].parent
+        } else {
+            if vm.envs[eid].bindings.get_cloned_str(name) is .Some(tid) {
+                return .Some(tid)
+            }
+            cur = vm.envs[eid].parent
         }
-        cur = vm.envs[eid].parent
     }
     .None
 }
@@ -388,6 +685,171 @@ pub fn eval_expr(mut vm: Vm, expr_id: u64, env_id: u64, ctx: Option<ObjCtx>) -> 
     res
 }
 
+/// Fast length-switched lookup for common `std.*` builtins (avoids SipHash on `std_layer`).
+priv fn lookup_std_builtin_fast(field: str) -> Option<BuiltinId> {
+    let n: u64 = field.len()
+    if n == 3u64 {
+        if field == "map" { return .Some(.Map) }
+        if field == "set" { return .Some(.Set) }
+        if field == "sum" { return .Some(.Sum) }
+        if field == "avg" { return .Some(.Avg) }
+        if field == "min" { return .Some(.Min) }
+        if field == "max" { return .Some(.Max) }
+        if field == "abs" { return .Some(.Abs) }
+        if field == "all" { return .Some(.All) }
+        if field == "any" { return .Some(.Any) }
+        if field == "get" { return .Some(.Get) }
+        return .None
+    }
+    if n == 4u64 {
+        if field == "join" { return .Some(.Join) }
+        if field == "sort" { return .Some(.Sort) }
+        if field == "uniq" { return .Some(.Uniq) }
+        if field == "type" { return .Some(.Type) }
+        if field == "trim" { return .Some(.Trim) }
+        return .None
+    }
+    if n == 5u64 {
+        if field == "split" { return .Some(.Split) }
+        if field == "range" { return .Some(.Range) }
+        if field == "slice" { return .Some(.Slice) }
+        if field == "foldl" { return .Some(.Foldl) }
+        if field == "foldr" { return .Some(.Foldr) }
+        if field == "count" { return .Some(.Count) }
+        if field == "prune" { return .Some(.Prune) }
+        if field == "round" { return .Some(.Round) }
+        if field == "floor" { return .Some(.Floor) }
+        if field == "lines" { return .Some(.Lines) }
+        return .None
+    }
+    if n == 6u64 {
+        if field == "format" { return .Some(.Format) }
+        if field == "length" { return .Some(.Length) }
+        if field == "filter" { return .Some(.Filter) }
+        if field == "base64" { return .Some(.Base64) }
+        if field == "member" { return .Some(.Member) }
+        if field == "substr" { return .Some(.Substr) }
+        if field == "extVar" { return .Some(.ExtVar) }
+        return .None
+    }
+    if n == 7u64 {
+        if field == "reverse" { return .Some(.Reverse) }
+        if field == "flatMap" { return .Some(.FlatMap) }
+        if field == "setDiff" { return .Some(.SetDiff) }
+        return .None
+    }
+    if n == 8u64 {
+        if field == "parseInt" { return .Some(.ParseInt) }
+        if field == "toString" { return .Some(.ToString) }
+        if field == "setUnion" { return .Some(.SetUnion) }
+        if field == "setInter" { return .Some(.SetInter) }
+        if field == "endsWith" { return .Some(.EndsWith) }
+        return .None
+    }
+    if n == 9u64 {
+        if field == "makeArray" { return .Some(.MakeArray) }
+        if field == "objectHas" { return .Some(.ObjectHas) }
+        if field == "parseJson" { return .Some(.ParseJson) }
+        if field == "setMember" { return .Some(.SetMember) }
+        if field == "filterMap" { return .Some(.FilterMap) }
+        return .None
+    }
+    if n == 10u64 {
+        if field == "mapWithKey" { return .Some(.MapWithKey) }
+        if field == "mergePatch" { return .Some(.MergePatch) }
+        if field == "startsWith" { return .Some(.StartsWith) }
+        if field == "asciiLower" { return .Some(.AsciiLower) }
+        if field == "asciiUpper" { return .Some(.AsciiUpper) }
+        if field == "strReplace" { return .Some(.StrReplace) }
+        return .None
+    }
+    if n == 12u64 {
+        if field == "objectFields" { return .Some(.ObjectFields) }
+        if field == "objectValues" { return .Some(.ObjectValues) }
+        if field == "mapWithIndex" { return .Some(.MapWithIndex) }
+        return .None
+    }
+    if n == 13u64 {
+        if field == "flattenArrays" { return .Some(.FlattenArrays) }
+        return .None
+    }
+    if n == 20u64 {
+        if field == "manifestJsonMinified" { return .Some(.ManifestJsonMinified) }
+        return .None
+    }
+    .None
+}
+
+priv fn try_direct_std_builtin(vm: Vm, target_id: u64, env_id: u64) -> Option<BuiltinId> {
+    if env_shadows_std(vm, .Some(env_id)) {
+        return .None
+    }
+    if vm.ast.exprs[target_id] is .FieldAccess { target, field } {
+        if vm.ast.exprs[target] is .Var(vname) {
+            if vname == "std" {
+                if lookup_std_builtin_fast(field) is .Some(bid) {
+                    return .Some(bid)
+                }
+                if vm.layers[vm.std_layer_id] is .Fields { fields, .. } {
+                    if fields.get_view_str(field) is .Some(fdef) {
+                        if fdef.source is .Const(.Func(fid)) {
+                            if vm.funcs[fid] is .Builtin(bid) {
+                                return .Some(bid)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn invoke_std_builtin_1(mut vm: Vm, bid: BuiltinId, arg0: u64, span: Span) -> Val fails { JsonnetError } {
+    vm.tick(span)?
+    vm.enter_stack(span)?
+    let res: Val = call_builtin_1(mut vm, bid, arg0, span) catch {
+        e => {
+            vm.leave_stack()
+            fail e
+        }
+    }
+    vm.leave_stack()
+    res
+}
+
+priv fn invoke_std_builtin_2(mut vm: Vm, bid: BuiltinId, arg0: u64, arg1: u64, span: Span) -> Val fails { JsonnetError } {
+    vm.tick(span)?
+    vm.enter_stack(span)?
+    let res: Val = call_builtin_2(mut vm, bid, arg0, arg1, span) catch {
+        e => {
+            vm.leave_stack()
+            fail e
+        }
+    }
+    vm.leave_stack()
+    res
+}
+
+priv fn invoke_std_builtin_many(
+    mut vm: Vm,
+    bid: BuiltinId,
+    move pos: Vec<u64>,
+    move named: Vec<(str, u64)>,
+    span: Span,
+) -> Val fails { JsonnetError } {
+    vm.tick(span)?
+    vm.enter_stack(span)?
+    let res: Val = call_builtin(mut vm, bid, move pos, move named, span) catch {
+        e => {
+            vm.leave_stack()
+            fail e
+        }
+    }
+    vm.leave_stack()
+    res
+}
+
 priv fn eval_expr_inner(
     mut vm: Vm,
     expr_id: u64,
@@ -395,229 +857,458 @@ priv fn eval_expr_inner(
     ctx: Option<ObjCtx>,
     span: Span,
 ) -> Val fails { JsonnetError } {
-    let expr: Expr = vm.ast.exprs[expr_id].clone()
-    match move expr {
-        .Null => Val.Null,
-        .Bool(b) => Val.Bool(b),
-        .Num(n) => Val.Num(n),
-        .Str(s) => Val.Str(move s),
+    // Match directly by view on `vm.ast.exprs[expr_id]` — ZERO AST node/Vec cloning!
+    // Simple non-mutating and single-ID arms return immediately; compound arms extract Copy IDs first.
+    let kind_tag: u8 = match vm.ast.exprs[expr_id] {
+        .Null => return Val.Null,
+        .Bool(b) => return Val.Bool(b),
+        .Num(n) => return Val.Num(n),
+        .Str(s) => return Val.Str(s.clone()),
         .SelfRef => {
             let .Some(c) = ctx else {
                 fail vm.make_error(.RuntimeError, span, "cannot use 'self' outside of an object")
             }
-            Val.Obj(c.self_obj)
-        },
-        .SuperRef => {
-            let .Some(c) = ctx else {
-                fail vm.make_error(.RuntimeError, span, "cannot use 'super' outside of an object")
-            }
-            if c.super_idx == 0 {
-                fail vm.make_error(.RuntimeError, span, "attempt to use 'super' when there is no super class")
-            }
-            let sup_id: u64 = obj_super_projection(mut vm, c.self_obj, c.super_idx)
-            Val.Obj(sup_id)
+            return Val.Obj(c.self_obj)
         },
         .Dollar => {
             let .Some(c) = ctx else {
                 fail vm.make_error(.RuntimeError, span, "cannot use '$' outside of an object")
             }
-            Val.Obj(c.root_obj)
+            return Val.Obj(c.root_obj)
         },
-        .Var(name) => {
-            let .Some(tid) = lookup_env(vm, env_id, name) else {
-                fail vm.make_error(.UndefinedVar, span, "undefined variable: $name")
-            }
-            force_thunk(mut vm, tid)?
-        },
-        .Arr(elems) => {
-            if elems.len() > vm.limits.max_collection_len {
-                fail vm.make_error(.RuntimeError, span, "array exceeds max_collection_len")
-            }
-            let thunks: Vec<u64> = Vec.with_capacity(elems.len())
-            for eid in elems {
-                let tid: u64 = vm.alloc_thunk(ThunkState.Pending { expr: eid, env: env_id, ctx })
-                thunks.push(tid)
-            }
-            Val.Arr(vm.alloc_arr(move thunks))
-        },
-        .ArrComp { body, specs } => {
-            let out_thunks: Vec<u64> = []
-            eval_arr_comp(mut vm, body, specs.view_of(), 0, env_id, ctx, mut out_thunks, span)?
-            Val.Arr(vm.alloc_arr(move out_thunks))
-        },
-        .Obj { members } => eval_obj_literal(mut vm, move members, env_id, ctx, span)?,
-        .ObjComp { locals, key, plus, vis, value, specs, field_span } => {
-            eval_obj_comp(mut vm, move locals, key, plus, vis, value, move specs, field_span, env_id, ctx, span)?
-        },
-        .FieldAccess { target, field } => {
-            let tv: Val = eval_expr(mut vm, target, env_id, ctx)?
-            match tv {
-                .Obj(oid) => obj_get_field(mut vm, oid, field, span)?,
-                other => fail vm.make_error(.TypeError, span, "cannot index ${other.type_name()} with field '$field'"),
-            }
-        },
-        .Index { target, index } => {
-            let tv: Val = eval_expr(mut vm, target, env_id, ctx)?
-            let iv: Val = eval_expr(mut vm, index, env_id, ctx)?
-            eval_index(mut vm, tv, iv, span)?
-        },
-        .SuperField { field } => {
-            let .Some(c) = ctx else {
-                fail vm.make_error(.RuntimeError, span, "cannot use 'super' outside of an object")
-            }
-            if c.super_idx == 0 {
-                fail vm.make_error(.RuntimeError, span, "attempt to use 'super' when there is no super class")
-            }
-            obj_get_field_at(mut vm, c.self_obj, c.super_idx, field, span)?
-        },
-        .SuperIndex { index } => {
-            let .Some(c) = ctx else {
-                fail vm.make_error(.RuntimeError, span, "cannot use 'super' outside of an object")
-            }
-            if c.super_idx == 0 {
-                fail vm.make_error(.RuntimeError, span, "attempt to use 'super' when there is no super class")
-            }
-            let iv: Val = eval_expr(mut vm, index, env_id, ctx)?
-            let .Str(field) = iv else {
-                fail vm.make_error(.TypeError, span, "super index must be a string, got ${iv.type_name()}")
-            }
-            obj_get_field_at(mut vm, c.self_obj, c.super_idx, field, span)?
-        },
-        .InSuper { key } => {
-            let .Some(c) = ctx else {
-                fail vm.make_error(.RuntimeError, span, "cannot use 'super' outside of an object")
-            }
-            let kv: Val = eval_expr(mut vm, key, env_id, ctx)?
-            let .Str(field) = kv else {
-                fail vm.make_error(.TypeError, span, "left operand of 'in super' must be a string, got ${kv.type_name()}")
-            }
-            if c.super_idx == 0 {
-                return Val.Bool(false)
-            }
-            let obj_layers: Vec<u64> = vm.objects[c.self_obj].layers.clone()
-            let found: bool = find_field_layer(vm.layers.view_of(), obj_layers.view_of(), c.super_idx, field).is_some()
-            Val.Bool(found)
-        },
-        .Slice { target, start, end, step } => {
-            let tv: Val = eval_expr(mut vm, target, env_id, ctx)?
-            let sv: Option<Val> = match start {
-                .Some(e) => .Some(eval_expr(mut vm, e, env_id, ctx)?),
-                .None => .None,
-            }
-            let ev: Option<Val> = match end {
-                .Some(e) => .Some(eval_expr(mut vm, e, env_id, ctx)?),
-                .None => .None,
-            }
-            let stv: Option<Val> = match step {
-                .Some(e) => .Some(eval_expr(mut vm, e, env_id, ctx)?),
-                .None => .None,
-            }
-            eval_slice(mut vm, tv, sv, ev, stv, span)?
-        },
-        .Apply { target, args, tailstrict } => {
-            let fv: Val = eval_expr(mut vm, target, env_id, ctx)?
-            let .Func(fid) = fv else {
-                fail vm.make_error(.TypeError, span, "cannot call value of type ${fv.type_name()}")
-            }
-            let pos_thunks: Vec<u64> = []
-            let named_thunks: Vec<(str, u64)> = []
-            for a in move args {
-                let tid: u64 = if tailstrict {
-                    let av: Val = eval_expr(mut vm, a.expr, env_id, ctx)?
-                    vm.alloc_thunk(ThunkState.Evaluated(move av))
-                } else {
-                    vm.alloc_thunk(ThunkState.Pending { expr: a.expr, env: env_id, ctx })
+        .SuperRef => 1u8,
+        .Var(_) => 2u8,
+        .Arr(_) => 3u8,
+        .ArrComp { .. } => 4u8,
+        .Obj { .. } => 5u8,
+        .ObjComp { .. } => 6u8,
+        .FieldAccess { .. } => 7u8,
+        .Index { .. } => 8u8,
+        .SuperField { .. } => 9u8,
+        .SuperIndex { .. } => 10u8,
+        .InSuper { .. } => 11u8,
+        .Slice { .. } => 12u8,
+        .Apply { .. } => 13u8,
+        .Unary { .. } => 14u8,
+        .Binary { .. } => 15u8,
+        .ObjExtend { .. } => 16u8,
+        .If { .. } => 17u8,
+        .Local { .. } => 18u8,
+        .Func { .. } => 19u8,
+        .Assert { .. } => 20u8,
+        .Error(_) => 21u8,
+        .Import(_) => 22u8,
+        .ImportStr(_) => 23u8,
+        .ImportBin(_) => 24u8,
+    }
+
+    if kind_tag == 2u8 {
+        let tid_opt: Option<u64> = match vm.ast.exprs[expr_id] {
+            .Var(name) => lookup_env(vm, env_id, name),
+            _ => .None,
+        }
+        let .Some(tid) = tid_opt else {
+            let vname: str = match vm.ast.exprs[expr_id] { .Var(n) => n.clone(), _ => "" }
+            fail vm.make_error(.UndefinedVar, span, "undefined variable: $vname")
+        }
+        return force_thunk(mut vm, tid)?
+    }
+    if kind_tag == 7u8 {
+        let target: u64 = 0u64
+        let field: str = ""
+        if vm.ast.exprs[expr_id] is .FieldAccess { target: t, field: f } {
+            target = t
+            field = f.clone()
+        }
+        let tv: Val = eval_expr(mut vm, target, env_id, ctx)?
+        return match tv {
+            .Obj(oid) => obj_get_field(mut vm, oid, field, span)?,
+            other => fail vm.make_error(.TypeError, span, "cannot index ${other.type_name()} with field '$field'"),
+        }
+    }
+    if kind_tag == 15u8 {
+        let op: BinOp = .Add
+        let lhs: u64 = 0u64
+        let rhs: u64 = 0u64
+        if vm.ast.exprs[expr_id] is .Binary { op: o, lhs: l, rhs: r } {
+            op = o
+            lhs = l
+            rhs = r
+        }
+        return eval_binary(mut vm, op, lhs, rhs, env_id, ctx, span)?
+    }
+    if kind_tag == 13u8 {
+        let target: u64 = 0u64
+        let tailstrict: bool = false
+        let nargs: u64 = 0u64
+        let has_named: bool = false
+        if vm.ast.exprs[expr_id] is .Apply { target: t, args, tailstrict: ts } {
+            target = t
+            tailstrict = ts
+            nargs = args.len()
+            for i in 0u64..nargs {
+                if args[i].name.is_some() {
+                    has_named = true
+                    break
                 }
-                match move a.name {
+            }
+        }
+        // Fast path: direct `std.<builtin>(...)` dispatch without evaluating `std` object or `FuncData`!
+        let direct_bid: Option<BuiltinId> = if !tailstrict {
+            try_direct_std_builtin(vm, target, env_id)
+        } else {
+            .None
+        }
+        if direct_bid is .Some(bid) {
+            if !has_named && nargs == 1u64 {
+                let a0_expr: u64 = match vm.ast.exprs[expr_id] { .Apply { args, .. } => args[0].expr, _ => 0u64 }
+                let tid0: u64 = vm.alloc_thunk(ThunkState.Pending { expr: a0_expr, env: env_id, ctx })
+                return invoke_std_builtin_1(mut vm, bid, tid0, span)?
+            }
+            if !has_named && nargs == 2u64 {
+                let a0_expr: u64 = 0u64
+                let a1_expr: u64 = 0u64
+                if vm.ast.exprs[expr_id] is .Apply { args, .. } {
+                    a0_expr = args[0].expr
+                    a1_expr = args[1].expr
+                }
+                let tid0: u64 = vm.alloc_thunk(ThunkState.Pending { expr: a0_expr, env: env_id, ctx })
+                let tid1: u64 = vm.alloc_thunk(ThunkState.Pending { expr: a1_expr, env: env_id, ctx })
+                return invoke_std_builtin_2(mut vm, bid, tid0, tid1, span)?
+            }
+            let pos_thunks: Vec<u64> = Vec.with_capacity(nargs)
+            let named_thunks: Vec<(str, u64)> = []
+            for i in 0u64..nargs {
+                let a_expr: u64 = 0u64
+                let a_name: Option<str> = .None
+                if vm.ast.exprs[expr_id] is .Apply { args, .. } {
+                    a_expr = args[i].expr
+                    a_name = match args[i].name {
+                        .Some(s) => .Some(s.clone()),
+                        .None => .None,
+                    }
+                }
+                let tid: u64 = vm.alloc_thunk(ThunkState.Pending { expr: a_expr, env: env_id, ctx })
+                match move a_name {
                     .None => pos_thunks.push(tid),
                     .Some(aname) => named_thunks.push((move aname, tid)),
                 }
             }
-            call_func_thunks(mut vm, fid, move pos_thunks, move named_thunks, tailstrict, span)?
-        },
-        .Unary { op, expr: inner } => {
-            let v: Val = eval_expr(mut vm, inner, env_id, ctx)?
-            eval_unary(vm, op, v, span)?
-        },
-        .Binary { op, lhs, rhs } => eval_binary(mut vm, op, lhs, rhs, env_id, ctx, span)?,
-        .ObjExtend { lhs, rhs } => {
-            let lv: Val = eval_expr(mut vm, lhs, env_id, ctx)?
-            let rv: Val = eval_expr(mut vm, rhs, env_id, ctx)?
-            eval_add(mut vm, lv, rv, span)?
-        },
-        .If { cond, then_branch, else_branch } => {
-            let cv: Val = eval_expr(mut vm, cond, env_id, ctx)?
-            let .Bool(b) = cv else {
-                fail vm.make_error(.TypeError, span, "if condition must be boolean, got ${cv.type_name()}")
-            }
-            if b {
-                eval_expr(mut vm, then_branch, env_id, ctx)?
+            return invoke_std_builtin_many(mut vm, bid, move pos_thunks, move named_thunks, span)?
+        }
+        let fv: Val = eval_expr(mut vm, target, env_id, ctx)?
+        let .Func(fid) = fv else {
+            fail vm.make_error(.TypeError, span, "cannot call value of type ${fv.type_name()}")
+        }
+        // Zero-Vec fast paths for 1-arg and 2-arg positional calls!
+        if !has_named && nargs == 1u64 {
+            let a0_expr: u64 = match vm.ast.exprs[expr_id] { .Apply { args, .. } => args[0].expr, _ => 0u64 }
+            let tid0: u64 = if tailstrict {
+                let av: Val = eval_expr(mut vm, a0_expr, env_id, ctx)?
+                vm.alloc_thunk(ThunkState.Evaluated(move av))
             } else {
-                match else_branch {
-                    .Some(eb) => eval_expr(mut vm, eb, env_id, ctx)?,
-                    .None => Val.Null,
+                vm.alloc_thunk(ThunkState.Pending { expr: a0_expr, env: env_id, ctx })
+            }
+            return call_func_1(mut vm, fid, tid0, tailstrict, span)?
+        }
+        if !has_named && nargs == 2u64 {
+            let a0_expr: u64 = 0u64
+            let a1_expr: u64 = 0u64
+            if vm.ast.exprs[expr_id] is .Apply { args, .. } {
+                a0_expr = args[0].expr
+                a1_expr = args[1].expr
+            }
+            let tid0: u64 = if tailstrict {
+                let av: Val = eval_expr(mut vm, a0_expr, env_id, ctx)?
+                vm.alloc_thunk(ThunkState.Evaluated(move av))
+            } else {
+                vm.alloc_thunk(ThunkState.Pending { expr: a0_expr, env: env_id, ctx })
+            }
+            let tid1: u64 = if tailstrict {
+                let av: Val = eval_expr(mut vm, a1_expr, env_id, ctx)?
+                vm.alloc_thunk(ThunkState.Evaluated(move av))
+            } else {
+                vm.alloc_thunk(ThunkState.Pending { expr: a1_expr, env: env_id, ctx })
+            }
+            return call_func_2(mut vm, fid, tid0, tid1, tailstrict, span)?
+        }
+        let pos_thunks: Vec<u64> = Vec.with_capacity(nargs)
+        let named_thunks: Vec<(str, u64)> = []
+        for i in 0u64..nargs {
+            let a_expr: u64 = 0u64
+            let a_name: Option<str> = .None
+            if vm.ast.exprs[expr_id] is .Apply { args, .. } {
+                a_expr = args[i].expr
+                a_name = match args[i].name {
+                    .Some(s) => .Some(s.clone()),
+                    .None => .None,
                 }
             }
-        },
-        .Local { binds, body } => {
-            let new_env: u64 = vm.alloc_env(.Some(env_id))
-            for b in move binds {
-                let tid: u64 = vm.alloc_thunk(ThunkState.Pending { expr: b.expr, env: new_env, ctx })
-                vm.envs[new_env].bindings.insert(move b.name, tid)
+            let tid: u64 = if tailstrict {
+                let av: Val = eval_expr(mut vm, a_expr, env_id, ctx)?
+                vm.alloc_thunk(ThunkState.Evaluated(move av))
+            } else {
+                vm.alloc_thunk(ThunkState.Pending { expr: a_expr, env: env_id, ctx })
             }
-            eval_expr(mut vm, body, new_env, ctx)?
-        },
-        .Func { params, body } => {
-            let fid: u64 = vm.alloc_func(FuncData.Closure {
-                params: move params,
-                body,
-                env: env_id,
-                ctx,
-                span,
-            })
-            Val.Func(fid)
-        },
-        .Assert { cond, msg, body } => {
-            let cv: Val = eval_expr(mut vm, cond, env_id, ctx)?
-            let .Bool(ok) = cv else {
-                fail vm.make_error(.TypeError, span, "assert condition must be boolean, got ${cv.type_name()}")
+            match move a_name {
+                .None => pos_thunks.push(tid),
+                .Some(aname) => named_thunks.push((move aname, tid)),
             }
-            if !ok {
-                let text: str = match msg {
-                    .Some(me) => {
-                        let mv: Val = eval_expr(mut vm, me, env_id, ctx)?
-                        val_to_string(mut vm, mv, span)?
-                    },
-                    .None => "Assertion failed",
-                }
-                fail vm.make_error(.AssertFailed, span, "assert failed: $text")
-            }
-            eval_expr(mut vm, body, env_id, ctx)?
-        },
-        .Error(inner) => {
-            let v: Val = eval_expr(mut vm, inner, env_id, ctx)?
-            let msg: str = val_to_string(mut vm, v, span)?
-            fail vm.make_error(.UserError, span, msg)
-        },
-        .Import(path) => eval_import(mut vm, path, span)?,
-        .ImportStr(path) => eval_import_str(mut vm, path, span)?,
-        .ImportBin(path) => eval_import_bin(mut vm, path, span)?,
+        }
+        return call_func_thunks(mut vm, fid, move pos_thunks, move named_thunks, tailstrict, span)?
     }
+    if kind_tag == 3u8 {
+        let n: u64 = match vm.ast.exprs[expr_id] { .Arr(elems) => elems.len(), _ => 0u64 }
+        if n > vm.limits.max_collection_len {
+            fail vm.make_error(.RuntimeError, span, "array exceeds max_collection_len")
+        }
+        let thunks: Vec<u64> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let eid: u64 = match vm.ast.exprs[expr_id] { .Arr(elems) => elems[i], _ => 0u64 }
+            let tid: u64 = vm.alloc_thunk(ThunkState.Pending { expr: eid, env: env_id, ctx })
+            thunks.push(tid)
+        }
+        return Val.Arr(vm.alloc_arr(move thunks))
+    }
+    if kind_tag == 5u8 {
+        return eval_obj_literal_by_id(mut vm, expr_id, env_id, ctx, span)?
+    }
+    if kind_tag == 18u8 {
+        let nbinds: u64 = 0u64
+        let body: u64 = 0u64
+        if vm.ast.exprs[expr_id] is .Local { binds, body: b } {
+            nbinds = binds.len()
+            body = b
+        }
+        let new_env: u64 = alloc_fast_env(mut vm, .Some(env_id))
+        for i in 0u64..nbinds {
+            let b_name: str = ""
+            let b_expr: u64 = 0u64
+            if vm.ast.exprs[expr_id] is .Local { binds, .. } {
+                b_name = binds[i].name.clone()
+                b_expr = binds[i].expr
+            }
+            let tid: u64 = vm.alloc_thunk(ThunkState.Pending { expr: b_expr, env: new_env, ctx })
+            env_insert(mut vm, new_env, move b_name, tid)
+        }
+        return eval_expr(mut vm, body, new_env, ctx)?
+    }
+    if kind_tag == 8u8 {
+        let target: u64 = 0u64
+        let index: u64 = 0u64
+        if vm.ast.exprs[expr_id] is .Index { target: t, index: ix } {
+            target = t
+            index = ix
+        }
+        let tv: Val = eval_expr(mut vm, target, env_id, ctx)?
+        let iv: Val = eval_expr(mut vm, index, env_id, ctx)?
+        return eval_index(mut vm, tv, iv, span)?
+    }
+    if kind_tag == 17u8 {
+        let cond: u64 = 0u64
+        let then_b: u64 = 0u64
+        let else_b: Option<u64> = .None
+        if vm.ast.exprs[expr_id] is .If { cond: c, then_branch: tb, else_branch: eb } {
+            cond = c
+            then_b = tb
+            else_b = eb
+        }
+        let cv: Val = eval_expr(mut vm, cond, env_id, ctx)?
+        let .Bool(b) = cv else {
+            fail vm.make_error(.TypeError, span, "if condition must be boolean, got ${cv.type_name()}")
+        }
+        return if b {
+            eval_expr(mut vm, then_b, env_id, ctx)?
+        } else {
+            match else_b {
+                .Some(eb) => eval_expr(mut vm, eb, env_id, ctx)?,
+                .None => Val.Null,
+            }
+        }
+    }
+    if kind_tag == 16u8 {
+        let lhs: u64 = 0u64
+        let rhs: u64 = 0u64
+        if vm.ast.exprs[expr_id] is .ObjExtend { lhs: l, rhs: r } {
+            lhs = l
+            rhs = r
+        }
+        let lv: Val = eval_expr(mut vm, lhs, env_id, ctx)?
+        let rv: Val = eval_expr(mut vm, rhs, env_id, ctx)?
+        return eval_add(mut vm, lv, rv, span)?
+    }
+    if kind_tag == 19u8 {
+        let params: Vec<Param> = []
+        let body: u64 = 0u64
+        if vm.ast.exprs[expr_id] is .Func { params: ps, body: b } {
+            params = ps.clone()
+            body = b
+        }
+        let fid: u64 = vm.alloc_func(FuncData.Closure {
+            params: move params,
+            body,
+            env: env_id,
+            ctx,
+            span,
+        })
+        return Val.Func(fid)
+    }
+    if kind_tag == 4u8 {
+        let body: u64 = 0u64
+        let nspecs: u64 = 0u64
+        if vm.ast.exprs[expr_id] is .ArrComp { body: b, specs } {
+            body = b
+            nspecs = specs.len()
+        }
+        let out_thunks: Vec<u64> = []
+        eval_arr_comp_by_id(mut vm, expr_id, body, 0u64, nspecs, env_id, ctx, mut out_thunks, span)?
+        return Val.Arr(vm.alloc_arr(move out_thunks))
+    }
+    if kind_tag == 6u8 {
+        return eval_obj_comp_by_id(mut vm, expr_id, env_id, ctx, span)?
+    }
+    if kind_tag == 9u8 {
+        let .Some(c) = ctx else {
+            fail vm.make_error(.RuntimeError, span, "cannot use 'super' outside of an object")
+        }
+        if c.super_idx == 0 {
+            fail vm.make_error(.RuntimeError, span, "attempt to use 'super' when there is no super class")
+        }
+        let field: str = match vm.ast.exprs[expr_id] { .SuperField { field: f } => f.clone(), _ => "" }
+        return obj_get_field_at(mut vm, c.self_obj, c.super_idx, field, span)?
+    }
+    if kind_tag == 14u8 {
+        let op: UnOp = .Plus
+        let inner: u64 = 0u64
+        if vm.ast.exprs[expr_id] is .Unary { op: o, expr: e } {
+            op = o
+            inner = e
+        }
+        let v: Val = eval_expr(mut vm, inner, env_id, ctx)?
+        return eval_unary(vm, op, v, span)?
+    }
+    if kind_tag == 1u8 {
+        let .Some(c) = ctx else {
+            fail vm.make_error(.RuntimeError, span, "cannot use 'super' outside of an object")
+        }
+        if c.super_idx == 0 {
+            fail vm.make_error(.RuntimeError, span, "attempt to use 'super' when there is no super class")
+        }
+        let sup_id: u64 = obj_super_projection(mut vm, c.self_obj, c.super_idx)
+        return Val.Obj(sup_id)
+    }
+    if kind_tag == 10u8 {
+        let .Some(c) = ctx else {
+            fail vm.make_error(.RuntimeError, span, "cannot use 'super' outside of an object")
+        }
+        if c.super_idx == 0 {
+            fail vm.make_error(.RuntimeError, span, "attempt to use 'super' when there is no super class")
+        }
+        let index: u64 = match vm.ast.exprs[expr_id] { .SuperIndex { index: ix } => ix, _ => 0u64 }
+        let iv: Val = eval_expr(mut vm, index, env_id, ctx)?
+        let .Str(field) = iv else {
+            fail vm.make_error(.TypeError, span, "super index must be a string, got ${iv.type_name()}")
+        }
+        return obj_get_field_at(mut vm, c.self_obj, c.super_idx, field, span)?
+    }
+    if kind_tag == 11u8 {
+        let .Some(c) = ctx else {
+            fail vm.make_error(.RuntimeError, span, "cannot use 'super' outside of an object")
+        }
+        let key: u64 = match vm.ast.exprs[expr_id] { .InSuper { key: k } => k, _ => 0u64 }
+        let kv: Val = eval_expr(mut vm, key, env_id, ctx)?
+        let .Str(field) = kv else {
+            fail vm.make_error(.TypeError, span, "left operand of 'in super' must be a string, got ${kv.type_name()}")
+        }
+        if c.super_idx == 0 {
+            return Val.Bool(false)
+        }
+        let found: bool = vm_find_field_layer(vm, c.self_obj, c.super_idx, field).is_some()
+        return Val.Bool(found)
+    }
+    if kind_tag == 12u8 {
+        let target: u64 = 0u64
+        let start: Option<u64> = .None
+        let end: Option<u64> = .None
+        let step: Option<u64> = .None
+        if vm.ast.exprs[expr_id] is .Slice { target: t, start: s, end: e, step: st } {
+            target = t
+            start = s
+            end = e
+            step = st
+        }
+        let tv: Val = eval_expr(mut vm, target, env_id, ctx)?
+        let sv: Option<Val> = match start {
+            .Some(e) => .Some(eval_expr(mut vm, e, env_id, ctx)?),
+            .None => .None,
+        }
+        let ev: Option<Val> = match end {
+            .Some(e) => .Some(eval_expr(mut vm, e, env_id, ctx)?),
+            .None => .None,
+        }
+        let stv: Option<Val> = match step {
+            .Some(e) => .Some(eval_expr(mut vm, e, env_id, ctx)?),
+            .None => .None,
+        }
+        return eval_slice(mut vm, tv, sv, ev, stv, span)?
+    }
+    if kind_tag == 20u8 {
+        let cond: u64 = 0u64
+        let msg: Option<u64> = .None
+        let body: u64 = 0u64
+        if vm.ast.exprs[expr_id] is .Assert { cond: c, msg: m, body: b } {
+            cond = c
+            msg = m
+            body = b
+        }
+        let cv: Val = eval_expr(mut vm, cond, env_id, ctx)?
+        let .Bool(ok) = cv else {
+            fail vm.make_error(.TypeError, span, "assert condition must be boolean, got ${cv.type_name()}")
+        }
+        if !ok {
+            let text: str = match msg {
+                .Some(me) => {
+                    let mv: Val = eval_expr(mut vm, me, env_id, ctx)?
+                    val_to_string(mut vm, mv, span)?
+                },
+                .None => "Assertion failed",
+            }
+            fail vm.make_error(.AssertFailed, span, "assert failed: $text")
+        }
+        return eval_expr(mut vm, body, env_id, ctx)?
+    }
+    if kind_tag == 21u8 {
+        let inner: u64 = match vm.ast.exprs[expr_id] { .Error(e) => e, _ => 0u64 }
+        let v: Val = eval_expr(mut vm, inner, env_id, ctx)?
+        let msg: str = val_to_string(mut vm, v, span)?
+        fail vm.make_error(.UserError, span, msg)
+    }
+    if kind_tag == 22u8 {
+        let path: str = match vm.ast.exprs[expr_id] { .Import(p) => p.clone(), _ => "" }
+        return eval_import(mut vm, path, span)?
+    }
+    if kind_tag == 23u8 {
+        let path: str = match vm.ast.exprs[expr_id] { .ImportStr(p) => p.clone(), _ => "" }
+        return eval_import_str(mut vm, path, span)?
+    }
+    let path: str = match vm.ast.exprs[expr_id] { .ImportBin(p) => p.clone(), _ => "" }
+    eval_import_bin(mut vm, path, span)?
 }
 
 // --- Comprehensions ---
 
-priv fn eval_arr_comp(
+priv fn eval_arr_comp_by_id(
     mut vm: Vm,
+    expr_id: u64,
     body: u64,
-    specs: [CompSpec],
     spec_idx: u64,
+    nspecs: u64,
     env_id: u64,
     ctx: Option<ObjCtx>,
     mut out: Vec<u64>,
     span: Span,
 ) fails { JsonnetError } {
-    if spec_idx >= specs.len {
+    if spec_idx >= nspecs {
         if out.len() >= vm.limits.max_collection_len {
             fail vm.make_error(.RuntimeError, span, "array comprehension exceeds max_collection_len")
         }
@@ -625,64 +1316,96 @@ priv fn eval_arr_comp(
         out.push(tid)
         return
     }
-    match specs[spec_idx] {
-        .For { var, iter, span: fsp } => {
-            let iv: Val = eval_expr(mut vm, iter, env_id, ctx)?
-            let .Arr(aid) = iv else {
-                fail vm.make_error(.TypeError, fsp, "comprehension 'for' expects array, got ${iv.type_name()}")
-            }
-            let elem_thunks: Vec<u64> = vm.arrays[aid].clone()
-            for etid in elem_thunks {
-                let next_env: u64 = vm.alloc_env(.Some(env_id))
-                vm.envs[next_env].bindings.insert(var.clone(), etid)
-                eval_arr_comp(mut vm, body, specs, spec_idx + 1, next_env, ctx, mut out, span)?
-            }
-        },
-        .If { cond, span: isp } => {
-            let cv: Val = eval_expr(mut vm, cond, env_id, ctx)?
-            let .Bool(ok) = cv else {
-                fail vm.make_error(.TypeError, isp, "comprehension 'if' expects boolean, got ${cv.type_name()}")
-            }
-            if ok {
-                eval_arr_comp(mut vm, body, specs, spec_idx + 1, env_id, ctx, mut out, span)?
-            }
-        },
+    let is_for: bool = false
+    let f_var: str = ""
+    let f_iter: u64 = 0u64
+    let f_span: Span = Span.none()
+    if vm.ast.exprs[expr_id] is .ArrComp { specs, .. } {
+        match specs[spec_idx] {
+            .For { var, iter, span: fsp } => {
+                is_for = true
+                f_var = var.clone()
+                f_iter = iter
+                f_span = fsp
+            },
+            .If { cond, span: isp } => {
+                f_iter = cond
+                f_span = isp
+            },
+        }
+    }
+    if is_for {
+        let iv: Val = eval_expr(mut vm, f_iter, env_id, ctx)?
+        let .Arr(aid) = iv else {
+            fail vm.make_error(.TypeError, f_span, "comprehension 'for' expects array, got ${iv.type_name()}")
+        }
+        let alen: u64 = vm.arrays[aid].len()
+        for i in 0u64..alen {
+            let etid: u64 = vm.arrays[aid][i]
+            let next_env: u64 = alloc_fast_env_1(mut vm, .Some(env_id), f_var.clone(), etid)
+            eval_arr_comp_by_id(mut vm, expr_id, body, spec_idx + 1, nspecs, next_env, ctx, mut out, span)?
+        }
+    } else {
+        let cv: Val = eval_expr(mut vm, f_iter, env_id, ctx)?
+        let .Bool(ok) = cv else {
+            fail vm.make_error(.TypeError, f_span, "comprehension 'if' expects boolean, got ${cv.type_name()}")
+        }
+        if ok {
+            eval_arr_comp_by_id(mut vm, expr_id, body, spec_idx + 1, nspecs, env_id, ctx, mut out, span)?
+        }
     }
 }
 
-priv fn eval_obj_comp(
+priv fn eval_obj_comp_by_id(
     mut vm: Vm,
-    move locals: Vec<LocalBind>,
-    key_expr: u64,
-    plus: bool,
-    vis: Visibility,
-    value_expr: u64,
-    move specs: Vec<CompSpec>,
-    field_span: Span,
+    expr_id: u64,
     env_id: u64,
     ctx: Option<ObjCtx>,
     span: Span,
 ) -> Val fails { JsonnetError } {
-    // Wrap value_expr with comprehension-level locals so each iteration's field sees both
-    // the iteration variables and the new comprehension object's `self`/`super`/`$`.
-    let effective_val_expr: u64 = if locals.is_empty() {
+    let key_expr: u64 = 0u64
+    let plus: bool = false
+    let vis: Visibility = .Default
+    let value_expr: u64 = 0u64
+    let field_span: Span = Span.none()
+    let nspecs: u64 = 0u64
+    let has_locals: bool = false
+    let locals_copy: Vec<LocalBind> = []
+    if vm.ast.exprs[expr_id] is .ObjComp { locals, key, plus: p, vis: v, value, specs, field_span: fsp } {
+        key_expr = key
+        plus = p
+        vis = v
+        value_expr = value
+        field_span = fsp
+        nspecs = specs.len()
+        if !locals.is_empty() {
+            has_locals = true
+            locals_copy = locals.clone()
+        }
+    }
+    let effective_val_expr: u64 = if !has_locals {
         value_expr
     } else {
-        vm.ast.push(Expr.Local { binds: move locals, body: value_expr }, field_span)
+        vm.ast.push(Expr.Local { binds: move locals_copy, body: value_expr }, field_span)
     }
 
+    let small: Vec<(str, FieldDef)> = []
+    let spilled: bool = false
     let field_order: Vec<str> = []
     let fields: std.SecureMap<str, FieldDef> = new_smap(vm.sip_key)
-    eval_obj_comp_step(
+    eval_obj_comp_step_by_id(
         mut vm,
+        expr_id,
         key_expr,
         plus,
         vis,
         effective_val_expr,
-        specs.view_of(),
-        0,
+        0u64,
+        nspecs,
         env_id,
         ctx,
+        mut small,
+        mut spilled,
         mut field_order,
         mut fields,
         field_span,
@@ -692,33 +1415,40 @@ priv fn eval_obj_comp(
         .Some(c) => .Some(c.root_obj),
         .None => .None,
     }
-    let lid: u64 = vm.alloc_layer(LayerData.Fields {
-        env: env_id,
-        outer_root,
-        locals: [],
-        asserts: [],
-        field_order: move field_order,
-        fields: move fields,
-    })
+    let lid: u64 = if !spilled {
+        alloc_small_layer(mut vm, env_id, outer_root, [], [], move small)
+    } else {
+        vm.alloc_layer(LayerData.Fields {
+            env: env_id,
+            outer_root,
+            locals: [],
+            asserts: [],
+            field_order: move field_order,
+            fields: move fields,
+        })
+    }
     let oid: u64 = vm.alloc_obj([lid], .None)
     Val.Obj(oid)
 }
 
-priv fn eval_obj_comp_step(
+priv fn eval_obj_comp_step_by_id(
     mut vm: Vm,
+    expr_id: u64,
     key_expr: u64,
     plus: bool,
     vis: Visibility,
     value_expr: u64,
-    specs: [CompSpec],
     spec_idx: u64,
+    nspecs: u64,
     env_id: u64,
     ctx: Option<ObjCtx>,
+    mut small: Vec<(str, FieldDef)>,
+    mut spilled: bool,
     mut field_order: Vec<str>,
     mut fields: std.SecureMap<str, FieldDef>,
     field_span: Span,
 ) fails { JsonnetError } {
-    if spec_idx >= specs.len {
+    if spec_idx >= nspecs {
         let kv: Val = eval_expr(mut vm, key_expr, env_id, ctx)?
         if kv is .Null {
             return
@@ -727,11 +1457,40 @@ priv fn eval_obj_comp_step(
             fail vm.make_error(.TypeError, field_span, "object comprehension field name must be string or null, got ${kv.type_name()}")
         }
         let kname: str = kname_v.clone()
-        if fields.contains_str(kname) {
-            fail vm.make_error(.RuntimeError, field_span, "duplicate field name: \"$kname\"")
-        }
-        if field_order.len() >= vm.limits.max_collection_len {
+        let cur_len: u64 = if !spilled { small.len() } else { field_order.len() }
+        if cur_len >= vm.limits.max_collection_len {
             fail vm.make_error(.RuntimeError, field_span, "object comprehension exceeds max_collection_len")
+        }
+        if !spilled {
+            let slen: u64 = small.len()
+            for si in 0u64..slen {
+                if small[si].0 == kname {
+                    fail vm.make_error(.RuntimeError, field_span, "duplicate field name: \"$kname\"")
+                }
+            }
+            if slen < 16u64 {
+                small.push((
+                    move kname,
+                    FieldDef {
+                        source: .Ast { expr: value_expr, env_override: .Some(env_id) },
+                        plus,
+                        vis,
+                        span: field_span,
+                    },
+                ))
+                return
+            }
+            // Spill to SecureMap on 17th entry
+            spilled = true
+            field_order.reserve(slen + 1u64)
+            for si in 0u64..slen {
+                let k_old: str = small[si].0.clone()
+                field_order.push(k_old.clone())
+                fields.insert(move k_old, small[si].1.clone())
+            }
+            small.clear()
+        } else if fields.contains_str(kname) {
+            fail vm.make_error(.RuntimeError, field_span, "duplicate field name: \"$kname\"")
         }
         field_order.push(kname.clone())
         fields.insert(
@@ -745,90 +1504,181 @@ priv fn eval_obj_comp_step(
         )
         return
     }
-    match specs[spec_idx] {
-        .For { var, iter, span: fsp } => {
-            let iv: Val = eval_expr(mut vm, iter, env_id, ctx)?
-            let .Arr(aid) = iv else {
-                fail vm.make_error(.TypeError, fsp, "comprehension 'for' expects array, got ${iv.type_name()}")
-            }
-            let elem_thunks: Vec<u64> = vm.arrays[aid].clone()
-            for etid in elem_thunks {
-                let next_env: u64 = vm.alloc_env(.Some(env_id))
-                vm.envs[next_env].bindings.insert(var.clone(), etid)
-                eval_obj_comp_step(
-                    mut vm,
-                    key_expr,
-                    plus,
-                    vis,
-                    value_expr,
-                    specs,
-                    spec_idx + 1,
-                    next_env,
-                    ctx,
-                    mut field_order,
-                    mut fields,
-                    field_span,
-                )?
-            }
-        },
-        .If { cond, span: isp } => {
-            let cv: Val = eval_expr(mut vm, cond, env_id, ctx)?
-            let .Bool(ok) = cv else {
-                fail vm.make_error(.TypeError, isp, "comprehension 'if' expects boolean, got ${cv.type_name()}")
-            }
-            if ok {
-                eval_obj_comp_step(
-                    mut vm,
-                    key_expr,
-                    plus,
-                    vis,
-                    value_expr,
-                    specs,
-                    spec_idx + 1,
-                    env_id,
-                    ctx,
-                    mut field_order,
-                    mut fields,
-                    field_span,
-                )?
-            }
-        },
+    let is_for: bool = false
+    let f_var: str = ""
+    let f_iter: u64 = 0u64
+    let f_span: Span = Span.none()
+    if vm.ast.exprs[expr_id] is .ObjComp { specs, .. } {
+        match specs[spec_idx] {
+            .For { var, iter, span: fsp } => {
+                is_for = true
+                f_var = var.clone()
+                f_iter = iter
+                f_span = fsp
+            },
+            .If { cond, span: isp } => {
+                f_iter = cond
+                f_span = isp
+            },
+        }
+    }
+    if is_for {
+        let iv: Val = eval_expr(mut vm, f_iter, env_id, ctx)?
+        let .Arr(aid) = iv else {
+            fail vm.make_error(.TypeError, f_span, "comprehension 'for' expects array, got ${iv.type_name()}")
+        }
+        let alen: u64 = vm.arrays[aid].len()
+        for i in 0u64..alen {
+            let etid: u64 = vm.arrays[aid][i]
+            let next_env: u64 = alloc_fast_env_1(mut vm, .Some(env_id), f_var.clone(), etid)
+            eval_obj_comp_step_by_id(
+                mut vm,
+                expr_id,
+                key_expr,
+                plus,
+                vis,
+                value_expr,
+                spec_idx + 1,
+                nspecs,
+                next_env,
+                ctx,
+                mut small,
+                mut spilled,
+                mut field_order,
+                mut fields,
+                field_span,
+            )?
+        }
+    } else {
+        let cv: Val = eval_expr(mut vm, f_iter, env_id, ctx)?
+        let .Bool(ok) = cv else {
+            fail vm.make_error(.TypeError, f_span, "comprehension 'if' expects boolean, got ${cv.type_name()}")
+        }
+        if ok {
+            eval_obj_comp_step_by_id(
+                mut vm,
+                expr_id,
+                key_expr,
+                plus,
+                vis,
+                value_expr,
+                spec_idx + 1,
+                nspecs,
+                env_id,
+                ctx,
+                mut small,
+                mut spilled,
+                mut field_order,
+                mut fields,
+                field_span,
+            )?
+        }
     }
 }
 
 // --- Object literal, inheritance, assertions, and field evaluation ---
 
-priv fn eval_obj_literal(
+priv fn eval_obj_literal_by_id(
     mut vm: Vm,
-    move members: Vec<ObjMember>,
+    expr_id: u64,
     env_id: u64,
     ctx: Option<ObjCtx>,
     span: Span,
 ) -> Val fails { JsonnetError } {
+    let nmembers: u64 = match vm.ast.exprs[expr_id] { .Obj { members } => members.len(), _ => 0u64 }
     let locals: Vec<LocalBind> = []
     let asserts: Vec<ObjAssert> = []
-    let field_order: Vec<str> = []
+    let use_small: bool = nmembers <= 16u64
+    let small: Vec<(str, FieldDef)> = if use_small { Vec.with_capacity(nmembers) } else { [] }
+    let field_order: Vec<str> = if use_small { [] } else { Vec.with_capacity(nmembers) }
     let fields: std.SecureMap<str, FieldDef> = new_smap(vm.sip_key)
 
-    for m in move members {
-        match move m {
-            .Local(lb) => locals.push(move lb),
-            .Assert { cond, msg, span: asp } => asserts.push(ObjAssert { cond, msg, span: asp }),
-            .Field { name, plus, vis, expr, span: fsp } => {
-                let key_opt: Option<str> = match move name {
-                    .Fixed(k) => .Some(move k),
-                    .Expr(ke) => {
-                        let kv: Val = eval_expr(mut vm, ke, env_id, ctx)?
-                        match move kv {
-                            .Null => .None,
-                            .Str(s) => .Some(move s),
-                            other => fail vm.make_error(.TypeError, fsp, "computed field name must be string or null, got ${other.type_name()}"),
-                        }
-                    },
+    for mi in 0u64..nmembers {
+        let mkind: u8 = 0u8
+        let lb_name: str = ""
+        let lb_expr: u64 = 0u64
+        let a_cond: u64 = 0u64
+        let a_msg: Option<u64> = .None
+        let a_span: Span = Span.none()
+        let f_fixed: bool = false
+        let f_name: str = ""
+        let f_key_expr: u64 = 0u64
+        let f_plus: bool = false
+        let f_vis: Visibility = .Default
+        let f_expr: u64 = 0u64
+        let f_span: Span = Span.none()
+
+        if vm.ast.exprs[expr_id] is .Obj { members } {
+            match members[mi] {
+                .Local(lb) => {
+                    mkind = 1u8
+                    lb_name = lb.name.clone()
+                    lb_expr = lb.expr
+                    a_span = lb.span
+                },
+                .Assert { cond, msg, span: asp } => {
+                    mkind = 2u8
+                    a_cond = cond
+                    a_msg = msg
+                    a_span = asp
+                },
+                .Field { name, plus, vis, expr, span: fsp } => {
+                    mkind = 3u8
+                    f_plus = plus
+                    f_vis = vis
+                    f_expr = expr
+                    f_span = fsp
+                    match name {
+                        .Fixed(k) => {
+                            f_fixed = true
+                            f_name = k.clone()
+                        },
+                        .Expr(ke) => {
+                            f_key_expr = ke
+                        },
+                    }
+                },
+            }
+        }
+
+        if mkind == 1u8 {
+            locals.push(LocalBind { name: move lb_name, expr: lb_expr, span: a_span })
+        } else if mkind == 2u8 {
+            asserts.push(ObjAssert { cond: a_cond, msg: a_msg, span: a_span })
+        } else if mkind == 3u8 {
+            let key_opt: Option<str> = if f_fixed {
+                .Some(move f_name)
+            } else {
+                let kv: Val = eval_expr(mut vm, f_key_expr, env_id, ctx)?
+                match move kv {
+                    .Null => .None,
+                    .Str(s) => .Some(move s),
+                    other => fail vm.make_error(.TypeError, f_span, "computed field name must be string or null, got ${other.type_name()}"),
                 }
-                if key_opt is .Some(kname) {
+            }
+            if key_opt is .Some(kname) {
+                if use_small {
+                    let slen: u64 = small.len()
+                    for si in 0u64..slen {
+                        if small[si].0 == kname {
+                            fail vm.make_error(.RuntimeError, f_span, "duplicate field name: \"$kname\"")
+                        }
+                    }
+                    if slen >= vm.limits.max_collection_len {
+                        fail vm.make_error(.RuntimeError, span, "object exceeds max_collection_len")
+                    }
+                    small.push((
+                        move kname,
+                        FieldDef {
+                            source: .Ast { expr: f_expr, env_override: .None },
+                            plus: f_plus,
+                            vis: f_vis,
+                            span: f_span,
+                        },
+                    ))
+                } else {
                     if fields.contains_str(kname) {
-                        fail vm.make_error(.RuntimeError, fsp, "duplicate field name: \"$kname\"")
+                        fail vm.make_error(.RuntimeError, f_span, "duplicate field name: \"$kname\"")
                     }
                     if field_order.len() >= vm.limits.max_collection_len {
                         fail vm.make_error(.RuntimeError, span, "object exceeds max_collection_len")
@@ -837,14 +1687,14 @@ priv fn eval_obj_literal(
                     fields.insert(
                         move kname,
                         FieldDef {
-                            source: .Ast { expr, env_override: .None },
-                            plus,
-                            vis,
-                            span: fsp,
+                            source: .Ast { expr: f_expr, env_override: .None },
+                            plus: f_plus,
+                            vis: f_vis,
+                            span: f_span,
                         },
                     )
                 }
-            },
+            }
         }
     }
 
@@ -852,28 +1702,32 @@ priv fn eval_obj_literal(
         .Some(c) => .Some(c.root_obj),
         .None => .None,
     }
-    let lid: u64 = vm.alloc_layer(LayerData.Fields {
-        env: env_id,
-        outer_root,
-        locals: move locals,
-        asserts: move asserts,
-        field_order: move field_order,
-        fields: move fields,
-    })
+    let lid: u64 = if use_small {
+        alloc_small_layer(mut vm, env_id, outer_root, move locals, move asserts, move small)
+    } else {
+        vm.alloc_layer(LayerData.Fields {
+            env: env_id,
+            outer_root,
+            locals: move locals,
+            asserts: move asserts,
+            field_order: move field_order,
+            fields: move fields,
+        })
+    }
     let oid: u64 = vm.alloc_obj([lid], .None)
     Val.Obj(oid)
 }
 
 /// Concatenate two object inheritance chains (`lhs + rhs`) into a fresh object instance.
 pub fn obj_extend(mut vm: Vm, lhs_id: u64, rhs_id: u64) -> u64 {
-    let left_layers: Vec<u64> = vm.objects[lhs_id].layers.clone()
-    let right_layers: Vec<u64> = vm.objects[rhs_id].layers.clone()
-    let merged: Vec<u64> = Vec.with_capacity(left_layers.len() + right_layers.len())
-    for lid in left_layers {
-        merged.push(lid)
+    let ln: u64 = vm.objects[lhs_id].layers.len()
+    let rn: u64 = vm.objects[rhs_id].layers.len()
+    let merged: Vec<u64> = Vec.with_capacity(ln + rn)
+    for i in 0u64..ln {
+        merged.push(vm.objects[lhs_id].layers[i])
     }
-    for lid in right_layers {
-        merged.push(lid)
+    for i in 0u64..rn {
+        merged.push(vm.objects[rhs_id].layers[i])
     }
     vm.alloc_obj(move merged, .None)
 }
@@ -922,11 +1776,20 @@ priv fn get_or_init_layer_env(mut vm: Vm, self_obj: u64, layer_pos: u64) -> (u64
         return (base_env, octx)
     }
 
+    let need_len: u64 = vm.objects[self_obj].layers.len()
+    if vm.objects[self_obj].layer_envs.len() < need_len {
+        let cur_l: u64 = vm.objects[self_obj].layer_envs.len()
+        vm.objects[self_obj].layer_envs.reserve(need_len - cur_l)
+        while vm.objects[self_obj].layer_envs.len() < need_len {
+            vm.objects[self_obj].layer_envs.push(.None)
+        }
+    }
+
     if vm.objects[self_obj].layer_envs[layer_pos] is .Some(cached_env) {
         return (cached_env, octx)
     }
 
-    let lenv: u64 = vm.alloc_env(.Some(base_env))
+    let lenv: u64 = alloc_fast_env(mut vm, .Some(base_env))
     vm.objects[self_obj].layer_envs[layer_pos] = .Some(lenv)
     for lb in move locals_copy {
         let tid: u64 = vm.alloc_thunk(ThunkState.Pending {
@@ -934,7 +1797,7 @@ priv fn get_or_init_layer_env(mut vm: Vm, self_obj: u64, layer_pos: u64) -> (u64
             env: lenv,
             ctx: .Some(octx),
         })
-        vm.envs[lenv].bindings.insert(move lb.name, tid)
+        env_insert(mut vm, lenv, move lb.name, tid)
     }
     (lenv, octx)
 }
@@ -1001,71 +1864,254 @@ pub fn run_obj_assertions(mut vm: Vm, obj_id: u64) fails { JsonnetError } {
     vm.objects[target_obj].asserts_state = .Checked
 }
 
+/// Walk `obj_id`'s layers `[0..max_excl]` top-down, returning `.Some((layer_pos, small_idx_or_MAX))`.
+priv fn vm_find_field_layer(vm: Vm, obj_id: u64, max_excl: u64, field: str) -> Option<(u64, u64)> {
+    let idx: u64 = max_excl
+    while idx > 0u64 {
+        idx -= 1u64
+        let lid: u64 = vm.objects[obj_id].layers[idx]
+        if lid < vm.layer_small.len() {
+            let slen: u64 = vm.layer_small[lid].len()
+            if slen > 0u64 {
+                for si in 0u64..slen {
+                    if vm.layer_small[lid][si].0 == field {
+                        return .Some((idx, si))
+                    }
+                }
+                continue
+            }
+        }
+        match vm.layers[lid] {
+            .Fields { fields, .. } => {
+                if fields.contains_str(field) {
+                    return .Some((idx, std.u64.MAX))
+                }
+            },
+            .OmitKey { key, scope_len } => {
+                if key == field {
+                    if scope_len >= idx {
+                        return .None
+                    }
+                    idx -= scope_len
+                }
+            },
+        }
+    }
+    .None
+}
+
+/// Resolve effective visibility of `field` across `obj_id.layers[0..max_excl]` (supports `layer_small`).
+priv fn vm_resolve_field_visibility(vm: Vm, obj_id: u64, max_excl: u64, field: str) -> Option<bool> {
+    let found: bool = false
+    let idx: u64 = max_excl
+    while idx > 0u64 {
+        idx -= 1u64
+        let lid: u64 = vm.objects[obj_id].layers[idx]
+        if lid < vm.layer_small.len() {
+            let slen: u64 = vm.layer_small[lid].len()
+            if slen > 0u64 {
+                for si in 0u64..slen {
+                    if vm.layer_small[lid][si].0 == field {
+                        found = true
+                        let v: Visibility = vm.layer_small[lid][si].1.vis
+                        if v is .Hidden { return .Some(false) }
+                        if v is .Visible { return .Some(true) }
+                        break
+                    }
+                }
+                continue
+            }
+        }
+        match vm.layers[lid] {
+            .Fields { fields, .. } => {
+                if fields.get_view_str(field) is .Some(fdef) {
+                    found = true
+                    if fdef.vis is .Hidden { return .Some(false) }
+                    if fdef.vis is .Visible { return .Some(true) }
+                }
+            },
+            .OmitKey { key, scope_len } => {
+                if key == field {
+                    if found { return .Some(true) }
+                    if scope_len >= idx { return .None }
+                    idx -= scope_len
+                }
+            },
+        }
+    }
+    if found { .Some(true) } else { .None }
+}
+
 /// Evaluate `field` on `obj_id`, running object assertions and memoizing the result on `obj_id`.
 pub fn obj_get_field(mut vm: Vm, obj_id: u64, field: str, span: Span) -> Val fails { JsonnetError } {
-    // Check memoization cache on this object instance
-    if vm.objects[obj_id].cache.get_cloned_str(field) is .Some(entry) {
-        match move entry {
-            .Evaluated(v) => {
-                run_obj_assertions(mut vm, obj_id)?
-                return v
-            },
-            .Evaluating => fail vm.make_error(.StackOverflow, span, "infinite recursion accessing field '$field'"),
+    // 1. Check inline small cache first (zero SipHash!)
+    if obj_id < vm.obj_caches.len() {
+        let clen: u64 = vm.obj_caches[obj_id].len()
+        for ci in 0u64..clen {
+            if vm.obj_caches[obj_id][ci].0 == field {
+                return match vm.obj_caches[obj_id][ci].1 {
+                    .Evaluated(v) => {
+                        let out_v: Val = v.clone()
+                        if !(vm.objects[obj_id].asserts_state is .Checked) {
+                            run_obj_assertions(mut vm, obj_id)?
+                        }
+                        out_v
+                    },
+                    .Evaluating => fail vm.make_error(.StackOverflow, span, "infinite recursion accessing field '$field'"),
+                }
+            }
+        }
+    }
+    // 2. Check overflow SecureMap cache only if non-empty
+    if !vm.objects[obj_id].cache.is_empty() {
+        if vm.objects[obj_id].cache.get_cloned_str(field) is .Some(entry) {
+            match move entry {
+                .Evaluated(v) => {
+                    if !(vm.objects[obj_id].asserts_state is .Checked) {
+                        run_obj_assertions(mut vm, obj_id)?
+                    }
+                    return v
+                },
+                .Evaluating => fail vm.make_error(.StackOverflow, span, "infinite recursion accessing field '$field'"),
+            }
         }
     }
 
+    let layer_count: u64 = vm.objects[obj_id].layers.len()
+    let .Some((found_pos, small_idx)) = vm_find_field_layer(vm, obj_id, layer_count, field) else {
+        fail vm.make_error(.NoSuchField, span, "field does not exist: $field")
+    }
+    obj_get_field_resolved(mut vm, obj_id, field, found_pos, small_idx, span)?
+}
+
+/// Evaluate an already-located field `(found_pos, small_idx)` on `obj_id` (checking cache & memoizing).
+priv fn obj_get_field_resolved(
+    mut vm: Vm,
+    obj_id: u64,
+    field: str,
+    found_pos: u64,
+    small_idx: u64,
+    span: Span,
+) -> Val fails { JsonnetError } {
     let self_obj: u64 = match vm.objects[obj_id].top_self {
         .Some(s) => s,
         .None => obj_id,
     }
-    let layer_count: u64 = vm.objects[obj_id].layers.len()
-
-    // Ensure field exists before running assertions so unknown field gives NoSuchField
-    let obj_layers: Vec<u64> = vm.objects[obj_id].layers.clone()
-    let found_pos_opt: Option<u64> = find_field_layer(vm.layers.view_of(), obj_layers.view_of(), layer_count, field)
-    if found_pos_opt.is_none() {
-        fail vm.make_error(.NoSuchField, span, "field does not exist: $field")
+    if !(vm.objects[self_obj].asserts_state is .Checked) {
+        run_obj_assertions(mut vm, self_obj)?
     }
 
-    run_obj_assertions(mut vm, self_obj)?
+    // Fast bypass for pure constants and pure literal AST fields (cannot recurse, cannot fail, zero cache/frame overhead!)
+    let lid: u64 = vm.objects[obj_id].layers[found_pos]
+    let fast_lit: Option<Val> = if small_idx != std.u64.MAX {
+        let fdef = vm.layer_small[lid][small_idx].1
+        if !fdef.plus || found_pos == 0u64 {
+            match fdef.source {
+                .Const(cv) => .Some(cv.clone()),
+                .Ast { expr, .. } => match vm.ast.exprs[expr] {
+                    .Null => .Some(Val.Null),
+                    .Bool(b) => .Some(Val.Bool(b)),
+                    .Num(n) => .Some(Val.Num(n)),
+                    .Str(s) => .Some(Val.Str(s.clone())),
+                    _ => .None,
+                },
+                .Thunk(_) => .None,
+            }
+        } else {
+            .None
+        }
+    } else {
+        match vm.layers[lid] {
+            .Fields { fields, .. } => {
+                if fields.get_view_str(field) is .Some(fdef) {
+                    if !fdef.plus || found_pos == 0u64 {
+                        match fdef.source {
+                            .Const(cv) => .Some(cv.clone()),
+                            .Ast { expr, .. } => match vm.ast.exprs[expr] {
+                                .Null => .Some(Val.Null),
+                                .Bool(b) => .Some(Val.Bool(b)),
+                                .Num(n) => .Some(Val.Num(n)),
+                                .Str(s) => .Some(Val.Str(s.clone())),
+                                _ => .None,
+                            },
+                            .Thunk(_) => .None,
+                        }
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            },
+            .OmitKey { .. } => .None,
+        }
+    }
+    if fast_lit is .Some(v) {
+        return v
+    }
 
-    vm.objects[obj_id].cache.insert(field.clone(), FieldCacheEntry.Evaluating)
-    vm.push_frame(span, "object <$field>")
-    let val: Val = obj_get_field_at(mut vm, self_obj, layer_count, field, span) catch {
+    // Memoize into inline small cache (<= 16 entries, zero SipHash) or overflow SecureMap
+    let use_small_cache: bool = obj_id < vm.obj_caches.len() && vm.obj_caches[obj_id].len() < 16u64
+    let small_cache_idx: u64 = if use_small_cache {
+        let ci: u64 = vm.obj_caches[obj_id].len()
+        vm.obj_caches[obj_id].push((field.clone(), FieldCacheEntry.Evaluating))
+        ci
+    } else {
+        vm.objects[obj_id].cache.insert(field.clone(), FieldCacheEntry.Evaluating)
+        std.u64.MAX
+    }
+
+    push_raw_frame(mut vm, span, 0u8, field.clone())
+    let val: Val = obj_get_field_at_pos(mut vm, self_obj, found_pos, small_idx, field, span) catch {
         e => {
-            vm.pop_frame()
-            let _ = vm.objects[obj_id].cache.remove(field)
+            pop_raw_frame(mut vm)
+            if use_small_cache {
+                // Remove evaluating slot cleanly
+                let clen: u64 = vm.obj_caches[obj_id].len()
+                if small_cache_idx + 1u64 == clen {
+                    vm.obj_caches[obj_id].truncate(small_cache_idx)
+                } else if small_cache_idx < clen {
+                    vm.obj_caches[obj_id].swap(small_cache_idx, clen - 1u64)
+                    vm.obj_caches[obj_id].truncate(clen - 1u64)
+                }
+            } else {
+                let _ = vm.objects[obj_id].cache.remove(field)
+            }
             fail e
         }
     }
-    vm.pop_frame()
-    vm.objects[obj_id].cache.insert(field.clone(), FieldCacheEntry.Evaluated(val.clone()))
+    pop_raw_frame(mut vm)
+    if use_small_cache {
+        vm.obj_caches[obj_id][small_cache_idx].1 = FieldCacheEntry.Evaluated(val.clone())
+    } else {
+        vm.objects[obj_id].cache.insert(field.clone(), FieldCacheEntry.Evaluated(val.clone()))
+    }
     val
 }
 
-/// Evaluate `field` searching `self_obj.layers[0..max_excl]` (handles `super` and `+:` deep merge).
-pub fn obj_get_field_at(
+/// Evaluate `field` directly at known `(layer_pos, small_idx)` on `self_obj`.
+priv fn obj_get_field_at_pos(
     mut vm: Vm,
     self_obj: u64,
-    max_excl: u64,
+    layer_pos: u64,
+    small_idx: u64,
     field: str,
     span: Span,
 ) -> Val fails { JsonnetError } {
-    let obj_layers: Vec<u64> = vm.objects[self_obj].layers.clone()
-    let .Some(layer_pos) = find_field_layer(vm.layers.view_of(), obj_layers.view_of(), max_excl, field) else {
-        fail vm.make_error(.NoSuchField, span, "field does not exist: $field")
-    }
-    let lid: u64 = obj_layers[layer_pos]
+    let lid: u64 = vm.objects[self_obj].layers[layer_pos]
 
-    // Extract field definition without holding a borrow on vm
-    let fdef: FieldDef = match vm.layers[lid] {
-        .Fields { fields, .. } => {
-            let .Some(d) = fields.get_cloned_str(field) else {
-                fail vm.make_error(.NoSuchField, span, "field does not exist: $field")
-            }
-            move d
-        },
-        .OmitKey { .. } => fail vm.make_error(.NoSuchField, span, "field does not exist: $field"),
+    let fdef: FieldDef = if small_idx != std.u64.MAX {
+        vm.layer_small[lid][small_idx].1.clone()
+    } else {
+        match vm.layers[lid] {
+            .Fields { fields, .. } => {
+                let .Some(d) = fields.get_cloned_str(field) else {
+                    fail vm.make_error(.NoSuchField, span, "field does not exist: $field")
+                }
+                move d
+            },
+            .OmitKey { .. } => fail vm.make_error(.NoSuchField, span, "field does not exist: $field"),
+        }
     }
 
     let own_val: Val = match move fdef.source {
@@ -1082,19 +2128,33 @@ pub fn obj_get_field_at(
     }
 
     if fdef.plus && layer_pos > 0 {
-        let has_super: bool = find_field_layer(vm.layers.view_of(), obj_layers.view_of(), layer_pos, field).is_some()
-        if has_super {
-            let sup_val: Val = obj_get_field_at(mut vm, self_obj, layer_pos, field, fdef.span)?
+        let sup_opt: Option<(u64, u64)> = vm_find_field_layer(vm, self_obj, layer_pos, field)
+        if sup_opt is .Some((sup_pos, sup_si)) {
+            let sup_val: Val = obj_get_field_at_pos(mut vm, self_obj, sup_pos, sup_si, field, fdef.span)?
             return eval_add(mut vm, sup_val, own_val, fdef.span)?
         }
     }
     own_val
 }
 
+/// Evaluate `field` searching `self_obj.layers[0..max_excl]` (handles `super` and `+:` deep merge).
+pub fn obj_get_field_at(
+    mut vm: Vm,
+    self_obj: u64,
+    max_excl: u64,
+    field: str,
+    span: Span,
+) -> Val fails { JsonnetError } {
+    let .Some((layer_pos, small_idx)) = vm_find_field_layer(vm, self_obj, max_excl, field) else {
+        fail vm.make_error(.NoSuchField, span, "field does not exist: $field")
+    }
+    obj_get_field_at_pos(mut vm, self_obj, layer_pos, small_idx, field, span)?
+}
+
 /// Check whether `obj_id` has `field` (optionally including hidden fields).
 pub fn obj_has_field(vm: Vm, obj_id: u64, field: str, include_hidden: bool) -> bool {
-    let obj_layers: Vec<u64> = vm.objects[obj_id].layers.clone()
-    match resolve_field_visibility(vm.layers.view_of(), obj_layers.view_of(), obj_layers.len(), field) {
+    let n: u64 = vm.objects[obj_id].layers.len()
+    match vm_resolve_field_visibility(vm, obj_id, n, field) {
         .None => false,
         .Some(is_vis) => include_hidden || is_vis,
     }
@@ -1102,8 +2162,216 @@ pub fn obj_has_field(vm: Vm, obj_id: u64, field: str, include_hidden: bool) -> b
 
 /// Return sorted field names of `obj_id` (visible only, or including hidden).
 pub fn obj_field_names(vm: Vm, obj_id: u64, include_hidden: bool) -> Vec<str> {
-    let obj_layers: Vec<u64> = vm.objects[obj_id].layers.clone()
-    collect_object_fields(vm.layers.view_of(), obj_layers.view_of(), include_hidden, vm.sip_key)
+    let n: u64 = vm.objects[obj_id].layers.len()
+    if n == 0u64 {
+        return []
+    }
+    if n == 1u64 {
+        let lid: u64 = vm.objects[obj_id].layers[0]
+        if lid < vm.layer_small.len() {
+            let slen: u64 = vm.layer_small[lid].len()
+            if slen > 0u64 {
+                let out: Vec<str> = Vec.with_capacity(slen)
+                for si in 0u64..slen {
+                    if include_hidden || !(vm.layer_small[lid][si].1.vis is .Hidden) {
+                        out.push(vm.layer_small[lid][si].0.clone())
+                    }
+                }
+                sort_field_names(mut out)
+                return out
+            }
+        }
+        return collect_object_fields(vm.layers.view_of(), vm.objects[obj_id].layers.view_of(), include_hidden, vm.sip_key)
+    }
+
+    // Multi-layer object: linear dedup up to 16 candidates (zero SecureMap!), spilling if > 16
+    let candidates: Vec<str> = []
+    let spilled: bool = false
+    let seen: std.SecureMap<str, bool> = new_smap(vm.sip_key)
+    for idx in 0u64..n {
+        let lid: u64 = vm.objects[obj_id].layers[idx]
+        if lid < vm.layer_small.len() && !vm.layer_small[lid].is_empty() {
+            let slen: u64 = vm.layer_small[lid].len()
+            for si in 0u64..slen {
+                let k = vm.layer_small[lid][si].0
+                if !spilled {
+                    let exists: bool = for ci in 0u64..candidates.len() {
+                        if candidates[ci] == k { break true }
+                    } else {
+                        false
+                    }
+                    if !exists {
+                        if candidates.len() < 16u64 {
+                            candidates.push(k.clone())
+                        } else {
+                            spilled = true
+                            for ci in 0u64..candidates.len() {
+                                seen.insert(candidates[ci].clone(), true)
+                            }
+                            seen.insert(k.clone(), true)
+                            candidates.push(k.clone())
+                        }
+                    }
+                } else if !seen.contains_str(k) {
+                    seen.insert(k.clone(), true)
+                    candidates.push(k.clone())
+                }
+            }
+        } else if vm.layers[lid] is .Fields { field_order, .. } {
+            let flen: u64 = field_order.len()
+            for fi in 0u64..flen {
+                let k = field_order[fi]
+                if !spilled {
+                    let exists: bool = for ci in 0u64..candidates.len() {
+                        if candidates[ci] == k { break true }
+                    } else {
+                        false
+                    }
+                    if !exists {
+                        if candidates.len() < 16u64 {
+                            candidates.push(k.clone())
+                        } else {
+                            spilled = true
+                            for ci in 0u64..candidates.len() {
+                                seen.insert(candidates[ci].clone(), true)
+                            }
+                            seen.insert(k.clone(), true)
+                            candidates.push(k.clone())
+                        }
+                    }
+                } else if !seen.contains_str(k) {
+                    seen.insert(k.clone(), true)
+                    candidates.push(k.clone())
+                }
+            }
+        }
+    }
+
+    let out: Vec<str> = Vec.with_capacity(candidates.len())
+    for k in move candidates {
+        if vm_resolve_field_visibility(vm, obj_id, n, k) is .Some(is_vis) {
+            if include_hidden || is_vis {
+                out.push(move k)
+            }
+        }
+    }
+    sort_field_names(mut out)
+    out
+}
+
+/// Zero-alloc stack-sorted minified JSON emission for single-layer small objects (`<= 16` fields).
+/// Returns `true` if handled, `false` to fall back to generic object manifestation.
+pub fn manifest_single_small_obj_minify(
+    mut vm: Vm,
+    oid: u64,
+    mut out: str,
+    span: Span,
+) -> bool fails { JsonnetError } {
+    if vm.objects[oid].layers.len() != 1u64 || vm.objects[oid].top_self.is_some() {
+        return false
+    }
+    let lid: u64 = vm.objects[oid].layers[0]
+    if lid >= vm.layer_small.len() {
+        return false
+    }
+    let slen: u64 = vm.layer_small[lid].len()
+    if slen == 0u64 || slen > 16u64 {
+        return false
+    }
+    if !(vm.objects[oid].asserts_state is .Checked) {
+        run_obj_assertions(mut vm, oid)?
+    }
+
+    let idxs: [u64; 16] = [0u64; 16]
+    let vis_n: u64 = 0u64
+    for si in 0u64..slen {
+        if !(vm.layer_small[lid][si].1.vis is .Hidden) {
+            idxs[vis_n] = si
+            vis_n += 1u64
+        }
+    }
+    // Stack insertion sort by key name (zero Vec alloc, zero key clones!)
+    for i in 1u64..vis_n {
+        let j: u64 = i
+        while j > 0u64 {
+            let a: u64 = idxs[j - 1u64]
+            let b: u64 = idxs[j]
+            if fast_str_cmp(vm.layer_small[lid][a].0, vm.layer_small[lid][b].0) is .Greater {
+                idxs[j - 1u64] = b
+                idxs[j] = a
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+
+    out.push_byte('{')
+    for ii in 0u64..vis_n {
+        let si: u64 = idxs[ii]
+        if ii > 0u64 {
+            out.push_byte(',')
+        }
+        push_escaped_json_str(mut out, vm.layer_small[lid][si].0)
+        out.push_byte(':')
+
+        // Direct literal emission without creating intermediate Val or cloning strings!
+        let emitted: bool = match vm.layer_small[lid][si].1.source {
+            .Const(cv) => match cv {
+                .Null => { out.push("null"); true },
+                .Bool(b) => { out.push(if b { "true" } else { "false" }); true },
+                .Num(num) => {
+                    if !num.is_finite() {
+                        fail vm.make_error(.ManifestError, span, "cannot manifest non-finite number")
+                    }
+                    push_jsonnet_num(mut out, num)
+                    true
+                },
+                .Str(s) => { push_escaped_json_str(mut out, s); true },
+                _ => false,
+            },
+            .Ast { expr, .. } => match vm.ast.exprs[expr] {
+                .Null => { out.push("null"); true },
+                .Bool(b) => { out.push(if b { "true" } else { "false" }); true },
+                .Num(num) => {
+                    if !num.is_finite() {
+                        fail vm.make_error(.ManifestError, span, "cannot manifest non-finite number")
+                    }
+                    push_jsonnet_num(mut out, num)
+                    true
+                },
+                .Str(s) => { push_escaped_json_str(mut out, s); true },
+                _ => false,
+            },
+            .Thunk(_) => false,
+        }
+        if !emitted {
+            let k: str = vm.layer_small[lid][si].0.clone()
+            // Check inline cache first in case a prior field on `self` already evaluated this field
+            let cached_v: Option<Val> = if oid < vm.obj_caches.len() {
+                let clen: u64 = vm.obj_caches[oid].len()
+                for ci in 0u64..clen {
+                    if vm.obj_caches[oid][ci].0 == k {
+                        break match vm.obj_caches[oid][ci].1 {
+                            .Evaluated(v) => .Some(v.clone()),
+                            .Evaluating => fail vm.make_error(.StackOverflow, span, "infinite recursion accessing field '$k'"),
+                        }
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            let fv: Val = match move cached_v {
+                .Some(v) => move v,
+                .None => obj_get_field_resolved(mut vm, oid, k, 0u64, si, span)?,
+            }
+            manifest_json_minify_buf(mut vm, fv, mut out, span)?
+        }
+    }
+    out.push_byte('}')
+    true
 }
 
 // --- Indexing, slicing, operators, and calls ---
@@ -1175,8 +2443,8 @@ pub fn eval_slice(
 
     match target {
         .Arr(aid) => {
-            let src_thunks: Vec<u64> = vm.arrays[aid].clone()
-            let len_i: i64 = src_thunks.len().to_i64()
+            let len_u: u64 = vm.arrays[aid].len()
+            let len_i: i64 = len_u.to_i64()
             let s_raw: i64 = start_i ?? 0i64
             let e_raw: i64 = end_i ?? len_i
             let s_adj: i64 = if s_raw < 0i64 { len_i + s_raw } else { s_raw }
@@ -1186,7 +2454,7 @@ pub fn eval_slice(
             let out: Vec<u64> = []
             let i: u64 = s_clamped
             while i < e_clamped {
-                out.push(src_thunks[i])
+                out.push(vm.arrays[aid][i])
                 i += st_u
             }
             Val.Arr(vm.alloc_arr(move out))
@@ -1443,14 +2711,14 @@ pub fn eval_add(mut vm: Vm, a: Val, b: Val, span: Span) -> Val fails { JsonnetEr
             Val.Str(move out)
         },
         (.Arr(a1), .Arr(a2)) => {
-            let t1: Vec<u64> = vm.arrays[a1].clone()
-            let t2: Vec<u64> = vm.arrays[a2].clone()
-            if t1.len() + t2.len() > vm.limits.max_collection_len {
+            let n1: u64 = vm.arrays[a1].len()
+            let n2: u64 = vm.arrays[a2].len()
+            if n1 + n2 > vm.limits.max_collection_len {
                 fail vm.make_error(.RuntimeError, span, "concatenated array exceeds max_collection_len")
             }
-            let merged: Vec<u64> = Vec.with_capacity(t1.len() + t2.len())
-            for t in t1 { merged.push(t) }
-            for t in t2 { merged.push(t) }
+            let merged: Vec<u64> = Vec.with_capacity(n1 + n2)
+            for i in 0u64..n1 { merged.push(vm.arrays[a1][i]) }
+            for i in 0u64..n2 { merged.push(vm.arrays[a2][i]) }
             Val.Arr(vm.alloc_arr(move merged))
         },
         (.Obj(o1), .Obj(o2)) => {
@@ -1480,18 +2748,16 @@ priv fn val_equals_inner(mut vm: Vm, a: Val, b: Val, span: Span) -> bool fails {
         (.Num(x), .Num(y)) => x == y,
         (.Str(x), .Str(y)) => x == y,
         (.Arr(aid), .Arr(bid)) => {
-            if aid == bid {
-                // Still must force? Wait: in Jsonnet [error 'a'] == [error 'a'] could differ if same,
-                // wait: comparing two distinct elements compares element-by-element.
-            }
-            let a_thunks: Vec<u64> = vm.arrays[aid].clone()
-            let b_thunks: Vec<u64> = vm.arrays[bid].clone()
-            if a_thunks.len() != b_thunks.len() {
+            let alen: u64 = vm.arrays[aid].len()
+            let blen: u64 = vm.arrays[bid].len()
+            if alen != blen {
                 return false
             }
-            for i in 0..a_thunks.len() {
-                let av: Val = force_thunk(mut vm, a_thunks[i])?
-                let bv: Val = force_thunk(mut vm, b_thunks[i])?
+            for i in 0..alen {
+                let ta: u64 = vm.arrays[aid][i]
+                let tb: u64 = vm.arrays[bid][i]
+                let av: Val = force_thunk(mut vm, ta)?
+                let bv: Val = force_thunk(mut vm, tb)?
                 if !val_equals(mut vm, av, bv, span)? {
                     return false
                 }
@@ -1543,23 +2809,181 @@ priv fn val_compare_inner(mut vm: Vm, a: Val, b: Val, span: Span) -> Ordering fa
         (.Num(x), .Num(y)) => {
             if x < y { .Less } else if x > y { .Greater } else { .Equal }
         },
-        (.Str(x), .Str(y)) => std.text.cmp(x, y),
+        (.Str(x), .Str(y)) => fast_str_cmp(x, y),
         (.Arr(aid), .Arr(bid)) => {
-            let at: Vec<u64> = vm.arrays[aid].clone()
-            let bt: Vec<u64> = vm.arrays[bid].clone()
-            let min_len: u64 = if at.len() < bt.len() { at.len() } else { bt.len() }
+            let alen: u64 = vm.arrays[aid].len()
+            let blen: u64 = vm.arrays[bid].len()
+            let min_len: u64 = if alen < blen { alen } else { blen }
             for i in 0..min_len {
-                let av: Val = force_thunk(mut vm, at[i])?
-                let bv: Val = force_thunk(mut vm, bt[i])?
+                let ta: u64 = vm.arrays[aid][i]
+                let tb: u64 = vm.arrays[bid][i]
+                let av: Val = force_thunk(mut vm, ta)?
+                let bv: Val = force_thunk(mut vm, tb)?
                 let ord: Ordering = val_compare(mut vm, av, bv, span)?
                 if !(ord is .Equal) {
                     return ord
                 }
             }
-            if at.len() < bt.len() { .Less } else if at.len() > bt.len() { .Greater } else { .Equal }
+            if alen < blen { .Less } else if alen > blen { .Greater } else { .Equal }
         },
         (x, y) => fail vm.make_error(.TypeError, span, "cannot compare ${x.type_name()} and ${y.type_name()}"),
     }
+}
+
+/// Zero-Vec fast 1-argument function invocation (closures and `std.*` builtins).
+pub fn call_func_1(
+    mut vm: Vm,
+    func_id: u64,
+    arg0: u64,
+    tailstrict: bool,
+    span: Span,
+) -> Val fails { JsonnetError } {
+    vm.tick(span)?
+    vm.enter_stack(span)?
+    let res: Val = match vm.funcs[func_id] {
+        .Builtin(bid) => {
+            call_builtin_1(mut vm, bid, arg0, span) catch {
+                e => {
+                    vm.leave_stack()
+                    fail e
+                }
+            }
+        },
+        .Closure { .. } => {
+            call_closure_pos(mut vm, func_id, 1u64, arg0, 0u64, tailstrict, span) catch {
+                e => {
+                    vm.leave_stack()
+                    fail e
+                }
+            }
+        },
+    }
+    vm.leave_stack()
+    res
+}
+
+/// Zero-Vec fast 2-argument function invocation (closures and `std.*` builtins).
+pub fn call_func_2(
+    mut vm: Vm,
+    func_id: u64,
+    arg0: u64,
+    arg1: u64,
+    tailstrict: bool,
+    span: Span,
+) -> Val fails { JsonnetError } {
+    vm.tick(span)?
+    vm.enter_stack(span)?
+    let res: Val = match vm.funcs[func_id] {
+        .Builtin(bid) => {
+            call_builtin_2(mut vm, bid, arg0, arg1, span) catch {
+                e => {
+                    vm.leave_stack()
+                    fail e
+                }
+            }
+        },
+        .Closure { .. } => {
+            call_closure_pos(mut vm, func_id, 2u64, arg0, arg1, tailstrict, span) catch {
+                e => {
+                    vm.leave_stack()
+                    fail e
+                }
+            }
+        },
+    }
+    vm.leave_stack()
+    res
+}
+
+/// Zero-clone positional closure invocation for 1 or 2 arguments (no `Vec<Param>` clone, no `assigned` Vec!).
+priv fn call_closure_pos(
+    mut vm: Vm,
+    func_id: u64,
+    nargs: u64,
+    arg0: u64,
+    arg1: u64,
+    tailstrict: bool,
+    call_span: Span,
+) -> Val fails { JsonnetError } {
+    let nparams: u64 = 0u64
+    let body: u64 = 0u64
+    let closure_env: u64 = 0u64
+    let closure_ctx: Option<ObjCtx> = .None
+    let fn_span: Span = Span.none()
+    if vm.funcs[func_id] is .Closure { params, body: b, env, ctx, span: fs } {
+        nparams = params.len()
+        body = b
+        closure_env = env
+        closure_ctx = ctx
+        fn_span = fs
+    }
+    if nargs > nparams {
+        fail vm.make_error(
+            .RuntimeError,
+            call_span,
+            "too many arguments: function expects at most $nparams, got $nargs",
+        )
+    }
+    let call_env: u64 = if nargs == 1u64 && nparams == 1u64 {
+        let p0: str = match vm.funcs[func_id] { .Closure { params, .. } => params[0].name.clone(), _ => "" }
+        alloc_fast_env_1(mut vm, .Some(closure_env), move p0, arg0)
+    } else if nargs == 2u64 && nparams == 2u64 {
+        let p0: str = ""
+        let p1: str = ""
+        if vm.funcs[func_id] is .Closure { params, .. } {
+            p0 = params[0].name.clone()
+            p1 = params[1].name.clone()
+        }
+        alloc_fast_env_2(mut vm, .Some(closure_env), move p0, arg0, move p1, arg1)
+    } else {
+        let ce: u64 = alloc_fast_env(mut vm, .Some(closure_env))
+        if nargs >= 1u64 {
+            let p0: str = match vm.funcs[func_id] { .Closure { params, .. } => params[0].name.clone(), _ => "" }
+            env_insert(mut vm, ce, move p0, arg0)
+        }
+        if nargs >= 2u64 {
+            let p1: str = match vm.funcs[func_id] { .Closure { params, .. } => params[1].name.clone(), _ => "" }
+            env_insert(mut vm, ce, move p1, arg1)
+        }
+        for i in nargs..nparams {
+            let pname: str = ""
+            let def_opt: Option<u64> = .None
+            if vm.funcs[func_id] is .Closure { params, .. } {
+                pname = params[i].name.clone()
+                def_opt = params[i].default
+            }
+            let .Some(def_expr) = def_opt else {
+                fail vm.make_error(.RuntimeError, call_span, "missing argument for parameter '$pname'")
+            }
+            let tid: u64 = vm.alloc_thunk(ThunkState.Pending {
+                expr: def_expr,
+                env: ce,
+                ctx: closure_ctx,
+            })
+            env_insert(mut vm, ce, move pname, tid)
+        }
+        ce
+    }
+    if tailstrict {
+        for i in 0u64..nparams {
+            let tid_opt: Option<u64> = match vm.funcs[func_id] {
+                .Closure { params, .. } => env_get_local(vm, call_env, params[i].name),
+                _ => .None,
+            }
+            if tid_opt is .Some(tid) {
+                let _ = force_thunk(mut vm, tid)?
+            }
+        }
+    }
+    push_raw_frame(mut vm, fn_span, 1u8, "")
+    let out: Val = eval_expr(mut vm, body, call_env, closure_ctx) catch {
+        e => {
+            pop_raw_frame(mut vm)
+            fail e
+        }
+    }
+    pop_raw_frame(mut vm)
+    out
 }
 
 /// Invoke a Jsonnet function (closure or `std.*` builtin) with pre-allocated argument thunks.
@@ -1573,8 +2997,7 @@ pub fn call_func_thunks(
 ) -> Val fails { JsonnetError } {
     vm.tick(span)?
     vm.enter_stack(span)?
-    let fdata: FuncData = vm.funcs[func_id].clone()
-    let res: Val = match move fdata {
+    let res: Val = match vm.funcs[func_id] {
         .Builtin(bid) => {
             call_builtin(mut vm, bid, move pos_thunks, move named_thunks, span) catch {
                 e => {
@@ -1583,14 +3006,10 @@ pub fn call_func_thunks(
                 }
             }
         },
-        .Closure { params, body, env, ctx, span: fn_span } => {
-            let res_c: Val = call_closure_inner(
+        .Closure { .. } => {
+            call_closure_inner(
                 mut vm,
-                move params,
-                body,
-                env,
-                ctx,
-                fn_span,
+                func_id,
                 move pos_thunks,
                 move named_thunks,
                 tailstrict,
@@ -1601,7 +3020,6 @@ pub fn call_func_thunks(
                     fail e
                 }
             }
-            move res_c
         },
     }
     vm.leave_stack()
@@ -1610,88 +3028,130 @@ pub fn call_func_thunks(
 
 priv fn call_closure_inner(
     mut vm: Vm,
-    move params: Vec<Param>,
-    body: u64,
-    closure_env: u64,
-    closure_ctx: Option<ObjCtx>,
-    fn_span: Span,
+    func_id: u64,
     move pos_thunks: Vec<u64>,
     move named_thunks: Vec<(str, u64)>,
     tailstrict: bool,
     call_span: Span,
 ) -> Val fails { JsonnetError } {
-    let nparams: u64 = params.len()
-    if pos_thunks.len() > nparams {
+    let nparams: u64 = 0u64
+    let body: u64 = 0u64
+    let closure_env: u64 = 0u64
+    let closure_ctx: Option<ObjCtx> = .None
+    let fn_span: Span = Span.none()
+    if vm.funcs[func_id] is .Closure { params, body: b, env, ctx, span: fs } {
+        nparams = params.len()
+        body = b
+        closure_env = env
+        closure_ctx = ctx
+        fn_span = fs
+    }
+    let npos: u64 = pos_thunks.len()
+    if npos > nparams {
         fail vm.make_error(
             .RuntimeError,
             call_span,
-            "too many arguments: function expects at most $nparams, got ${pos_thunks.len()}",
+            "too many arguments: function expects at most $nparams, got $npos",
         )
     }
 
-    let call_env: u64 = vm.alloc_env(.Some(closure_env))
-    let assigned: Vec<bool> = Vec.with_capacity(nparams)
-    for _ in 0..nparams {
-        assigned.push(false)
-    }
+    let call_env: u64 = alloc_fast_env(mut vm, .Some(closure_env))
 
-    // Bind positional arguments
-    for i in 0..pos_thunks.len() {
-        vm.envs[call_env].bindings.insert(params[i].name.clone(), pos_thunks[i])
-        assigned[i] = true
-    }
-
-    // Bind named arguments
-    for pair in move named_thunks {
-        let found_idx: Option<u64> = .None
-        for i in 0..nparams {
-            if params[i].name == pair.0 {
-                found_idx = .Some(i)
-                break
+    if named_thunks.is_empty() {
+        // Fast positional-only path (zero `assigned: Vec<bool>` alloc!)
+        for i in 0..npos {
+            let pname: str = match vm.funcs[func_id] { .Closure { params, .. } => params[i].name.clone(), _ => "" }
+            env_insert(mut vm, call_env, move pname, pos_thunks[i])
+        }
+        for i in npos..nparams {
+            let pname: str = ""
+            let def_opt: Option<u64> = .None
+            if vm.funcs[func_id] is .Closure { params, .. } {
+                pname = params[i].name.clone()
+                def_opt = params[i].default
             }
-        }
-        let .Some(pi) = found_idx else {
-            fail vm.make_error(.RuntimeError, call_span, "function has no parameter named '${pair.0}'")
-        }
-        if assigned[pi] {
-            fail vm.make_error(.RuntimeError, call_span, "parameter '${pair.0}' bound more than once")
-        }
-        vm.envs[call_env].bindings.insert(move pair.0, pair.1)
-        assigned[pi] = true
-    }
-
-    // Fill defaults for unbound parameters (evaluated lazily in call_env unless tailstrict)
-    for i in 0..nparams {
-        if !assigned[i] {
-            let .Some(def_expr) = params[i].default else {
-                fail vm.make_error(.RuntimeError, call_span, "missing argument for parameter '${params[i].name}'")
+            let .Some(def_expr) = def_opt else {
+                fail vm.make_error(.RuntimeError, call_span, "missing argument for parameter '$pname'")
             }
             let tid: u64 = vm.alloc_thunk(ThunkState.Pending {
                 expr: def_expr,
                 env: call_env,
                 ctx: closure_ctx,
             })
-            vm.envs[call_env].bindings.insert(params[i].name.clone(), tid)
+            env_insert(mut vm, call_env, move pname, tid)
+        }
+    } else {
+        let assigned: Vec<bool> = Vec.with_capacity(nparams)
+        for _ in 0..nparams {
+            assigned.push(false)
+        }
+        for i in 0..npos {
+            let pname: str = match vm.funcs[func_id] { .Closure { params, .. } => params[i].name.clone(), _ => "" }
+            env_insert(mut vm, call_env, move pname, pos_thunks[i])
+            assigned[i] = true
+        }
+        for pair in move named_thunks {
+            let found_idx: Option<u64> = if vm.funcs[func_id] is .Closure { params, .. } {
+                for i in 0..nparams {
+                    if params[i].name == pair.0 {
+                        break .Some(i)
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            let .Some(pi) = found_idx else {
+                fail vm.make_error(.RuntimeError, call_span, "function has no parameter named '${pair.0}'")
+            }
+            if assigned[pi] {
+                fail vm.make_error(.RuntimeError, call_span, "parameter '${pair.0}' bound more than once")
+            }
+            env_insert(mut vm, call_env, move pair.0, pair.1)
+            assigned[pi] = true
+        }
+        for i in 0..nparams {
+            if !assigned[i] {
+                let pname: str = ""
+                let def_opt: Option<u64> = .None
+                if vm.funcs[func_id] is .Closure { params, .. } {
+                    pname = params[i].name.clone()
+                    def_opt = params[i].default
+                }
+                let .Some(def_expr) = def_opt else {
+                    fail vm.make_error(.RuntimeError, call_span, "missing argument for parameter '$pname'")
+                }
+                let tid: u64 = vm.alloc_thunk(ThunkState.Pending {
+                    expr: def_expr,
+                    env: call_env,
+                    ctx: closure_ctx,
+                })
+                env_insert(mut vm, call_env, move pname, tid)
+            }
         }
     }
 
-    // Under tailstrict, force all bound arguments before evaluating body
     if tailstrict {
         for i in 0..nparams {
-            if vm.envs[call_env].bindings.get_cloned_str(params[i].name) is .Some(tid) {
+            let tid_opt: Option<u64> = match vm.funcs[func_id] {
+                .Closure { params, .. } => env_get_local(vm, call_env, params[i].name),
+                _ => .None,
+            }
+            if tid_opt is .Some(tid) {
                 let _ = force_thunk(mut vm, tid)?
             }
         }
     }
 
-    vm.push_frame(fn_span, "function call")
+    push_raw_frame(mut vm, fn_span, 1u8, "")
     let out: Val = eval_expr(mut vm, body, call_env, closure_ctx) catch {
         e => {
-            vm.pop_frame()
+            pop_raw_frame(mut vm)
             fail e
         }
     }
-    vm.pop_frame()
+    pop_raw_frame(mut vm)
     out
 }
 
@@ -1783,17 +3243,17 @@ priv fn eval_import(mut vm: Vm, path: str, span: Span) -> Val fails { JsonnetErr
         }
     }
     vm.import_in_progress.push(resolved.clone())
-    vm.push_frame(span, "import \"$resolved\"")
+    push_raw_frame(mut vm, span, 2u8, resolved.clone())
     let val: Val = eval_code_snippet(mut vm, resolved, content) catch {
         e => {
-            vm.pop_frame()
+            pop_raw_frame(mut vm)
             if !vm.import_in_progress.is_empty() {
                 vm.import_in_progress.truncate(vm.import_in_progress.len() - 1)
             }
             fail e
         }
     }
-    vm.pop_frame()
+    pop_raw_frame(mut vm)
     if !vm.import_in_progress.is_empty() {
         vm.import_in_progress.truncate(vm.import_in_progress.len() - 1)
     }
@@ -1849,9 +3309,10 @@ priv fn materialize_value_inner(mut vm: Vm, v: Val, span: Span) -> Value fails {
         },
         .Str(s) => Value.Str(s.clone()),
         .Arr(aid) => {
-            let thunks: Vec<u64> = vm.arrays[aid].clone()
-            let items: Vec<Value> = Vec.with_capacity(thunks.len())
-            for tid in thunks {
+            let n: u64 = vm.arrays[aid].len()
+            let items: Vec<Value> = Vec.with_capacity(n)
+            for i in 0..n {
+                let tid: u64 = vm.arrays[aid][i]
                 let ev: Val = force_thunk(mut vm, tid)?
                 let mv: Value = materialize_value(mut vm, ev, span)?
                 items.push(move mv)
@@ -1888,6 +3349,23 @@ pub fn val_from_value(mut vm: Vm, move v: Value) -> Val {
             Val.Arr(vm.alloc_arr_vals(move vals))
         },
         .Obj(pairs) => {
+            if pairs.len() <= 16u64 {
+                let small: Vec<(str, FieldDef)> = Vec.with_capacity(pairs.len())
+                for p in move pairs {
+                    let vv: Val = val_from_value(mut vm, move p.1)
+                    small.push((
+                        move p.0,
+                        FieldDef {
+                            source: .Const(move vv),
+                            plus: false,
+                            vis: .Default,
+                            span: Span.none(),
+                        },
+                    ))
+                }
+                let lid: u64 = alloc_small_layer(mut vm, 0u64, .None, [], [], move small)
+                return Val.Obj(vm.alloc_obj([lid], .None))
+            }
             let field_order: Vec<str> = Vec.with_capacity(pairs.len())
             let fields: std.SecureMap<str, FieldDef> = new_smap(vm.sip_key)
             for p in move pairs {

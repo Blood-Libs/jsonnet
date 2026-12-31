@@ -2,6 +2,17 @@
 
 All notable changes to `jsonnet` are documented in this file.
 
+## [0.2.0] - 2026-12-31
+
+### Performance
+- **Zero-alloc small-scope `FastEnv` arena (`eval.blood`)**: inline 4-slot lexical frames with O(1) `shadows_std` tracking eliminate `SecureMap` allocation and SipHash overhead across `local` bindings, comprehensions, object locals, and closure calls while keeping 100% `v0.1.0` `Vm`/`EnvData` API compatibility.
+- **Flat small-layer & small-cache tables (`eval.blood`, `object.blood`, `stdlib.blood`)**: layers and per-object field caches with `<= 16` entries use flat `Vec` side-tables (spilling transparently to `SecureMap` above 16), eliminating SipHash and duplicate key clones across object literals, comprehensions, `std.mergePatch`, `std.prune`, `std.mapWithKey`, and `std.objectKeysValues`.
+- **Lazy stack-frame materialization (`RawFrame`)**: `obj_get_field` and closure calls record compact `Span` frames and resolve `line:col` lazily only in `Vm.make_error`, removing O(N) source scans on every field evaluation.
+- **Direct `std.*` builtin dispatch & zero-Vec arity paths (`eval.blood`, `stdlib.blood`)**: `try_direct_std_builtin`, `builtin_arity`, `call_func_1`/`call_func_2`, and `call_builtin_1`/`call_builtin_2` bypass `std` object lookup, `builtin_param_names` `Vec<str>` allocation, and argument `Vec` allocation; eliminated `vm.arrays[aid].clone()` across all stdlib array/set/join/fold operations and added in-place insertion sort (`<= 16`) in `merge_sort_keyed` and `sort_field_names`.
+- **Dedicated stack-sorted minified JSON emitter (`manifest.blood`, `eval.blood`, `value.blood`, `format.blood`)**: single-layer small objects sort visible field indices on the stack and emit literal fields directly without `Vec<str>` allocations or intermediate `Val`/string clones; added fast integer formatting (`push_i64_decimal`), single-pass unescaped JSON string emission, and stack-buffered `%s`/`%d` formatting.
+- **Zero-clone lexer & parser fast paths (`lexer.blood`, `parser.blood`)**: tight whitespace loop, `match`-dispatched punctuation, zero-`Bytes` unescaped string lexing, fast `u64` integer accumulation, `take_tok_text` move extraction in parser, and removal of redundant `src`/`file` clones on `Parser`.
+- **Measured benchmark improvement (`_bench/49-jsonnet/fixture.bin`, bit-exact FNV-1a `1517995607221929416`)**: VM BIR steps `30,577,705` -> `4,898,809` (`6.24x` speedup), heap allocations `~8,343` -> `~2,406` (`3.47x` fewer), buffer copies `~2,179` -> `~706` (`3.09x` fewer).
+
 ## [0.1.0] - 2026-12-30
 
 ### Added

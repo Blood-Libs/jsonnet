@@ -368,6 +368,24 @@ pub fn resolve_field_visibility(
     if found { .Some(true) } else { .None }
 }
 
+pub fn sort_field_names(mut out: Vec<str>) {
+    let n: u64 = out.len()
+    if n <= 1u64 {
+        return
+    }
+    if n <= 16u64 {
+        for i in 1u64..n {
+            let j: u64 = i
+            while j > 0u64 && (fast_str_cmp(out[j - 1u64], out[j]) is .Greater) {
+                out.swap(j - 1u64, j)
+                j -= 1u64
+            }
+        }
+        return
+    }
+    out.sort_by { a, b => fast_str_cmp(a, b) }
+}
+
 /// Collect all field names of `obj_layers` (either visible-only or including hidden),
 /// sorted lexicographically (the Jsonnet specification canonical order).
 pub fn collect_object_fields(
@@ -376,9 +394,40 @@ pub fn collect_object_fields(
     include_hidden: bool,
     sip_key: std.crypto.SipKey,
 ) -> Vec<str> {
+    let n: u64 = obj_layers.len
+    if n == 0u64 {
+        return []
+    }
+    // Fast path: single-layer object (~85% of objects) — zero `SecureMap` dedup & zero visibility walk!
+    if n == 1u64 {
+        let lid: u64 = obj_layers[0]
+        return match all_layers[lid] {
+            .Fields { field_order, fields, .. } => {
+                if include_hidden {
+                    let out: Vec<str> = field_order.clone()
+                    sort_field_names(mut out)
+                    out
+                } else {
+                    let flen: u64 = field_order.len()
+                    let out: Vec<str> = Vec.with_capacity(flen)
+                    for i in 0u64..flen {
+                        let k = field_order[i]
+                        if fields.get_view_str(k) is .Some(fdef) {
+                            if !(fdef.vis is .Hidden) {
+                                out.push(k.clone())
+                            }
+                        }
+                    }
+                    sort_field_names(mut out)
+                    out
+                }
+            },
+            .OmitKey { .. } => [],
+        }
+    }
+
     let seen: std.SecureMap<str, bool> = new_smap(sip_key)
     let candidates: Vec<str> = []
-    let n: u64 = obj_layers.len
     for idx in 0..n {
         let lid: u64 = obj_layers[idx]
         match all_layers[lid] {
@@ -402,6 +451,6 @@ pub fn collect_object_fields(
             }
         }
     }
-    out.sort_by { a, b => std.text.cmp(a, b) }
+    sort_field_names(mut out)
     out
 }

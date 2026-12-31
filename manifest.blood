@@ -33,10 +33,85 @@ pub fn manifest_json(
     key_val_sep: str,
     span: Span,
 ) -> str fails { JsonnetError } {
-    let out: str = ""
+    if mode is .Minify {
+        let out: str = std.text.with_capacity(256u64)
+        manifest_json_minify_buf(mut vm, v, mut out, span)?
+        return out
+    }
+    let out: str = std.text.with_capacity(256u64)
     let cur_pad: str = ""
     manifest_json_buf(mut vm, v, mode, indent, newline, key_val_sep, mut cur_pad, mut out, span)?
     out
+}
+
+pub fn manifest_json_minify_buf(
+    mut vm: Vm,
+    v: Val,
+    mut out: str,
+    span: Span,
+) fails { JsonnetError } {
+    vm.enter_stack(span)?
+    let res: () = manifest_json_minify_inner(mut vm, v, mut out, span) catch {
+        e => {
+            vm.leave_stack()
+            fail e
+        }
+    }
+    vm.leave_stack()
+    res
+}
+
+priv fn manifest_json_minify_inner(
+    mut vm: Vm,
+    v: Val,
+    mut out: str,
+    span: Span,
+) fails { JsonnetError } {
+    match v {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Num(n) => {
+            if !n.is_finite() {
+                fail vm.make_error(.ManifestError, span, "cannot manifest non-finite number")
+            }
+            push_jsonnet_num(mut out, n)
+        },
+        .Str(s) => push_escaped_json_str(mut out, s),
+        .Arr(aid) => {
+            let n: u64 = vm.arrays[aid].len()
+            out.push_byte('[')
+            for i in 0..n {
+                let tid: u64 = vm.arrays[aid][i]
+                let item: Val = force_thunk(mut vm, tid)?
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                manifest_json_minify_buf(mut vm, item, mut out, span)?
+            }
+            out.push_byte(']')
+        },
+        .Obj(oid) => {
+            if manifest_single_small_obj_minify(mut vm, oid, mut out, span)? {
+                return
+            }
+            run_obj_assertions(mut vm, oid)?
+            let keys: Vec<str> = obj_field_names(vm, oid, false)
+            let n: u64 = keys.len()
+            out.push_byte('{')
+            for i in 0..n {
+                let k = keys[i]
+                let fv: Val = obj_get_field(mut vm, oid, k, span)?
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                push_escaped_json_str(mut out, k)
+                out.push_byte(':')
+                manifest_json_minify_buf(mut vm, fv, mut out, span)?
+            }
+            out.push_byte('}')
+        },
+        .Func(_) => fail vm.make_error(.ManifestError, span, "couldn't manifest function"),
+    }
 }
 
 priv fn manifest_json_buf(
@@ -83,15 +158,15 @@ priv fn manifest_json_buf_inner(
         },
         .Str(s) => push_escaped_json_str(mut out, s),
         .Arr(aid) => {
-            let thunks: Vec<u64> = vm.arrays[aid].clone()
-            let n: u64 = thunks.len()
-            out.push("[")
+            let n: u64 = vm.arrays[aid].len()
+            out.push_byte('[')
             let prev_pad: str = cur_pad.clone()
             cur_pad.push(indent)
             for i in 0..n {
-                let item: Val = force_thunk(mut vm, thunks[i])?
+                let tid: u64 = vm.arrays[aid][i]
+                let item: Val = force_thunk(mut vm, tid)?
                 if i > 0 {
-                    out.push(",")
+                    out.push_byte(',')
                 }
                 match mode {
                     .Manifest | .Std => {
@@ -302,9 +377,10 @@ pub fn manifest_yaml_stream(
     let .Arr(aid) = v else {
         fail vm.make_error(.TypeError, span, "manifestYamlStream expects an array, got ${v.type_name()}")
     }
-    let thunks: Vec<u64> = vm.arrays[aid].clone()
+    let n: u64 = vm.arrays[aid].len()
     let out: str = ""
-    for tid in thunks {
+    for i in 0..n {
+        let tid: u64 = vm.arrays[aid][i]
         let item: Val = force_thunk(mut vm, tid)?
         out.push("---\n")
         let cur_pad: str = ""
